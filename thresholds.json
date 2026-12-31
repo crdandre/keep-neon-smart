@@ -1,6 +1,6 @@
 {
   "cold_prefill_tokens": 45000,
-  "idle_minutes_for_cold_resume": 10,
+  "idle_minutes_for_cold_resume": 35,
   "large_paste_chars": 40000,
   "min_thinking_chars_on_nontrivial": 40,
   "min_output_tokens_for_thinking_check": 400,

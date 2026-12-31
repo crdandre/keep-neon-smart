@@ -24,7 +24,7 @@ def _load_module():
 def _base_cfg(tmp_path: Path) -> dict:
     return {
         "cold_prefill_tokens": 45000,
-        "idle_minutes_for_cold_resume": 10,
+        "idle_minutes_for_cold_resume": 35,
         "large_paste_chars": 40000,
         "min_thinking_chars_on_nontrivial": 40,
         "min_output_tokens_for_thinking_check": 400,
@@ -171,6 +171,7 @@ def test_near_cold_high_uncached_turn_triggers_and_missing_thinking_does_not_fal
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[Keep Neon Smart]" in msg
     assert "High uncached prefill" in msg
+    assert "second model" not in msg
     assert "Tier 2" not in msg
     assert "Thinking collapse" not in msg
     rows = [json.loads(line) for line in (tmp_path / "telemetry.jsonl").read_text().splitlines()]
@@ -190,7 +191,7 @@ def test_pre_invocation_warns_once_within_cooldown_and_re_alerts_after_expiry(tm
             {
                 "step_index": 12,
                 "type": "PLANNER_RESPONSE",
-                "created_at": (now - timedelta(minutes=20)).isoformat(),
+                "created_at": (now - timedelta(minutes=40)).isoformat(),
                 "model": "gemini-4-neon-high",
                 "input_tokens": 2500,
                 "cache_read_tokens": 70000,
@@ -212,6 +213,7 @@ def test_pre_invocation_warns_once_within_cooldown_and_re_alerts_after_expiry(tm
     assert "[Keep Neon Smart]" in msg
     assert "Oversized inline prompt" in msg
     assert "Cold resume risk" in msg
+    assert "second model" not in msg
     assert step["metadata"]["source"] == "keep-neon-smart"
     # Antigravity protobuf schema requires map<string, string> for metadata (no list values).
     assert all(isinstance(k, str) and isinstance(v, str) for k, v in step["metadata"].items())
@@ -223,6 +225,65 @@ def test_pre_invocation_warns_once_within_cooldown_and_re_alerts_after_expiry(tm
     # After 30-minute cooldown: re-alerts cleanly.
     later = mod.handle_pre_invocation(ev, cfg, now + timedelta(minutes=35))
     assert "Cold resume risk" in later["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_pre_invocation_stays_silent_on_short_idle_and_flags_mid_chat_model_switch(tmp_path: Path) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    now = datetime(2026, 12, 31, 22, 42, tzinfo=timezone.utc)
+    tx = tmp_path / "transcript.jsonl"
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 20,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now - timedelta(minutes=15)).isoformat(),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 2600,
+                "cache_read_tokens": 135000,
+                "output_tokens": 800,
+                "thinking": "Detailed reasoning block." * 4,
+            }
+        ],
+    )
+
+    # 15m idle (< 35m threshold) on the same model stays silent.
+    same_model = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-switch",
+            "modelName": "gemini-4-neon-high",
+            "lastUserInput": "Short follow-up",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    )
+    assert same_model == {}
+
+    # Mid-chat tier switch (high -> xhigh) warns before the guaranteed cold prefill.
+    switched = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-switch",
+            "modelName": "gemini-4-neon-xhigh",
+            "lastUserInput": "Short follow-up",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    )
+    msg = switched["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Mid-chat model switch" in msg
+    assert "gemini-4-neon-high to gemini-4-neon-xhigh" in msg
+    assert "Run /compact" in msg
+    assert "second model" not in msg
+
+    # Benign truncated previous model name or switch away from Neon must not false-trigger.
+    assert mod.is_model_switch_cold("gemini-4-neon", "gemini-4-neon-high", cfg) is False
+    assert mod.is_model_switch_cold("gemini-4-neon-high", "gemini-helium-xhigh", cfg) is False
+    assert mod.is_model_switch_cold("gemini-helium-xhigh", "gemini-4-neon-high", cfg) is True
 
 
 def test_blocking_cannot_be_bypassed_by_retry(tmp_path: Path) -> None:

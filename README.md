@@ -12,8 +12,8 @@ Response quality in long Antigravity chats with Gemini Neon can drop without rai
 
 Large uncached prefills occur in three common situations:
 
-- **Idle breaks:** Stepping away from a long thread lets the server-side prompt cache expire, forcing Antigravity to resend the full context uncached on the next turn. Because cache lifetime is managed server-side and varies, the default pre-turn check warns after 10 minutes idle when total context reaches 45,000 tokens.
-- **Mid-chat model or tier switches:** Changing model or reasoning level inside an existing thread invalidates the cached prefix.
+- **Idle breaks:** Stepping away from a long thread lets the server-side prompt cache expire, forcing Antigravity to resend the full context uncached on the next turn. In local logs, cache misses stayed near 10% up to 30 minutes idle, climbed past 50% between 30 and 60 minutes, and reached 96% past 60 minutes, so the default pre-turn check warns at 35 minutes idle when total context reaches 45,000 tokens.
+- **Mid-chat model or tier switches:** Changing model or reasoning level inside an existing thread invalidates the cached prefix immediately, so the pre-turn check warns before that turn runs whenever context is at least 45,000 tokens.
 - **Oversized pastes:** Pasting a large block of text (40,000 characters or more) directly into chat adds a large uncached input immediately.
 
 `keep-neon-smart` reports these hidden conditions at 45,000 uncached tokens so you have headroom to adjust your workflow:
@@ -30,8 +30,9 @@ The hook uses only standard Python modules, reads local `transcript.jsonl` files
 | Phase | Condition | Default threshold | Warning guidance |
 | :--- | :--- | :--- | :--- |
 | `PreInvocation` | Oversized inline paste | `>= 40,000` chars | Save large dumps to a file and read them through a subagent (can optionally stop the turn). |
-| `PreInvocation` | Cold resume risk | `>= 45,000` total tokens after `>= 10` min idle | Run `/compact` before heavy reasoning or verify with a second model (can optionally stop the turn). |
-| `PostInvocation` | High uncached prefill | `>= 45,000` uncached `input_tokens` | Run `/compact` before the next heavy turn or verify with a second model. |
+| `PreInvocation` | Mid-chat model switch | Model or tier change into Neon with `>= 45,000` total tokens | Run `/compact` before heavy reasoning (can optionally stop the turn). |
+| `PreInvocation` | Cold resume risk | `>= 45,000` total tokens after `>= 35` min idle | Run `/compact` before heavy reasoning (can optionally stop the turn). |
+| `PostInvocation` | High uncached prefill | `>= 45,000` uncached `input_tokens` | Run `/compact` before the next heavy turn. |
 | `PostInvocation` | Shadow or unexpected route | Suffix `-s` or unexpected model swap on a Neon request | Verify non-trivial work with a second model. |
 | `PostInvocation` | Thinking collapse | `< 40` thinking chars on `>= 400` non-tool output tokens | Verify the turn before relying on it. |
 
@@ -84,7 +85,7 @@ Edit `thresholds.json` in the repository directory to adjust any cutoff, or over
 ```json
 {
   "cold_prefill_tokens": 45000,
-  "idle_minutes_for_cold_resume": 10,
+  "idle_minutes_for_cold_resume": 35,
   "large_paste_chars": 40000,
   "min_thinking_chars_on_nontrivial": 40,
   "min_output_tokens_for_thinking_check": 400,
@@ -104,7 +105,7 @@ By default, all checks inject non-blocking warnings. Set `block_on_cold_resume` 
 
 - **Antigravity only:** The hook reads Antigravity `PreInvocation` and `PostInvocation` payloads, parses `PLANNER_RESPONSE` entries in `transcript.jsonl`, and returns Antigravity `injectSteps` objects.
 - **Mechanical telemetry only:** `keep-neon-smart` checks token, cache, routing, and thinking metrics. Because a short, cached turn can still contain a logic or math error, use manual review or a second model when high-stakes verification is needed.
-- **Empirical defaults:** Prompt-cache lifetime is controlled server-side, and the default limits (`45,000` uncached tokens and `10` idle minutes) are practical starting values that you can tune in `thresholds.json` from your own `--report` history.
+- **Empirical defaults:** Prompt-cache lifetime is controlled server-side, and the default limits (`45,000` uncached tokens and `35` idle minutes) are practical starting values that you can tune in `thresholds.json` from your own `--report` history.
 
 ## Testing
 

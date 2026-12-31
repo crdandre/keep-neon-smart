@@ -23,7 +23,7 @@ DEFAULT_THRESHOLDS_PATH = Path(__file__).resolve().parent / "thresholds.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "cold_prefill_tokens": 45000,
-    "idle_minutes_for_cold_resume": 10,
+    "idle_minutes_for_cold_resume": 35,
     "large_paste_chars": 40000,
     "min_thinking_chars_on_nontrivial": 40,
     "min_output_tokens_for_thinking_check": 400,
@@ -83,6 +83,19 @@ def is_neon_model(model: str, cfg: dict[str, Any]) -> bool:
         return False
     prefixes = [str(p).lower() for p in cfg.get("neon_model_prefixes", ["gemini-4-neon"])]
     return any(low.startswith(prefix) for prefix in prefixes)
+
+
+def is_model_switch_cold(prev_model: str, next_model: str, cfg: dict[str, Any]) -> bool:
+    prev_norm = (prev_model or "").strip().lower()
+    next_norm = (next_model or "").strip().lower()
+    if not prev_norm or not next_norm or prev_norm == next_norm:
+        return False
+    if not is_neon_model(next_norm, cfg):
+        return False
+    prefixes = {str(p).lower() for p in cfg.get("neon_model_prefixes", ["gemini-4-neon"])}
+    if prev_norm in prefixes and next_norm.startswith(prev_norm + "-"):
+        return False
+    return True
 
 
 def is_shadow_route(actual_model: str, requested_model: str, cfg: dict[str, Any]) -> bool:
@@ -269,26 +282,39 @@ def handle_pre_invocation(
         )
 
     cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
-    idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 10))
+    idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 35))
     last_step = read_last_planner_step(transcript_path)
     if last_step is not None:
-        step_model = str(last_step.get("model") or model_name)
+        prev_model = str(last_step.get("model") or "").strip()
+        step_model = prev_model or model_name
         if is_neon_model(step_model, cfg) or is_neon_model(model_name, cfg):
             in_tok = int(last_step.get("input_tokens") or 0)
             cache_tok = int(last_step.get("cache_read_tokens") or 0)
             total_ctx = in_tok + cache_tok
-            created = parse_iso_utc(last_step.get("created_at"))
-            idle_min = ((now - created).total_seconds() / 60.0) if created else 0.0
-            if total_ctx >= cold_limit and idle_min >= idle_limit:
+            if total_ctx >= cold_limit:
                 bucket = total_ctx // 15000
-                alert_items.append(
-                    (
-                        f"cold_resume_risk:{bucket}",
-                        f"[Keep Neon Smart] Cold resume risk (~{total_ctx:,} tokens after {idle_min:.0f}m idle, "
-                        f"threshold {cold_limit:,}). Recommend /compact before heavy reasoning or verify with a second model.",
-                        bool(cfg.get("block_on_cold_resume")),
+                if is_model_switch_cold(prev_model, model_name, cfg):
+                    alert_items.append(
+                        (
+                            f"model_switch_cold:{prev_model.lower()}->{model_name.strip().lower()}:{bucket}",
+                            f"[Keep Neon Smart] Mid-chat model switch ({prev_model} to {model_name.strip()}) "
+                            f"invalidates the prompt cache (~{total_ctx:,} tokens >= {cold_limit:,}). "
+                            "Run /compact before heavy reasoning.",
+                            bool(cfg.get("block_on_cold_resume")),
+                        )
                     )
-                )
+                else:
+                    created = parse_iso_utc(last_step.get("created_at"))
+                    idle_min = ((now - created).total_seconds() / 60.0) if created else 0.0
+                    if idle_min >= idle_limit:
+                        alert_items.append(
+                            (
+                                f"cold_resume_risk:{bucket}",
+                                f"[Keep Neon Smart] Cold resume risk (~{total_ctx:,} tokens after {idle_min:.0f}m idle, "
+                                f"threshold {cold_limit:,}). Run /compact before heavy reasoning.",
+                                bool(cfg.get("block_on_cold_resume")),
+                            )
+                        )
 
     if not alert_items:
         return {}
@@ -362,7 +388,7 @@ def handle_post_invocation(
             (
                 f"cold_prefill_cliff:{bucket}",
                 f"[Keep Neon Smart] High uncached prefill ({in_tok:,} uncached tokens >= {cold_limit:,}). "
-                "Surface a 1-line warning recommending /compact before the next heavy turn or verify with a second model.",
+                "Surface a 1-line warning recommending /compact before the next heavy turn.",
             )
         )
 
