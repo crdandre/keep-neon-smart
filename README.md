@@ -1,19 +1,55 @@
 # keep-neon-smart
 
-A zero-dependency local check-engine light for Antigravity Gemini Neon sessions.
+`keep-neon-smart` is a local Antigravity hook that monitors Gemini Neon sessions for context and routing conditions that reduce response quality. It runs before and after each turn, produces no output while a session is within normal limits, and inserts a one-line warning when a configured limit is exceeded.
 
-Long chats can silently drop their prompt cache after idle breaks, send huge uncached prefills, route to a `-s` shadow variant, or return long answers with almost no internal thinking. `keep-neon-smart` stays completely silent while a session is healthy and flashes a single-line warning when a mechanical threshold trips, so you know when to run `/compact` or verify with a second model.
+## Why use it
 
-## Why use it alongside a second-model audit
+Response quality in long Antigravity chats with Gemini Neon can drop without raising an error. After an idle break, the prompt cache can expire and force Antigravity to resend tens or hundreds of thousands of uncached tokens on the next turn. Antigravity can also route a turn to a `-s` shadow model, send an oversized paste that fills context immediately, or return a long reply with almost no internal thinking.
 
-`keep-neon-smart` does **not** judge semantic correctness or replace peer review by another model. It solves a different problem:
+`keep-neon-smart` reports these hidden conditions when they occur so you can adjust your workflow right away:
 
-- **Zero cost and ~20 ms overhead on 100% of turns:** Pure Python standard library, local `transcript.jsonl` reads only, zero external packages, and zero network calls.
-- **Catches infrastructure failure modes an external reviewer cannot see:** A second model only reads your final output. It cannot tell that Antigravity just re-sent 200k uncached tokens, routed to a `-s` backend, or skipped thinking.
-- **Prevents bad turns before they run (`PreInvocation`):** Flags idle cold resumes and huge raw pastes before heavy reasoning starts.
-- **Tracks session health over time (`--report`):** Logs per-turn token, cache, route, and thinking telemetry locally so you can calibrate thresholds from real data.
+- Run `/compact` before a heavy reasoning turn when an idle chat has accumulated a large uncached context.
+- Move oversized pastes into files and read them through a subagent instead of pasting raw dumps into chat.
+- Inspect an output carefully when Antigravity routes a turn to a `-s` variant or generates a long reply with minimal thinking.
+- Review local telemetry across days or weeks to count cache misses and calibrate thresholds from recorded data.
 
-Example report from a real 30-day workload:
+The hook uses only standard Python modules, reads local `transcript.jsonl` files, makes no network calls, and adds roughly 20 ms per turn.
+
+## What it checks
+
+| Phase | Condition | Default threshold | Warning guidance |
+| :--- | :--- | :--- | :--- |
+| `PreInvocation` | Oversized inline paste | `>= 40,000` chars | Save large dumps to a file and read them through a subagent (can optionally stop the turn). |
+| `PreInvocation` | Cold resume risk | `>= 45,000` total tokens after `>= 10` min idle | Run `/compact` before heavy reasoning or verify with a second model (can optionally stop the turn). |
+| `PostInvocation` | High uncached prefill | `>= 45,000` uncached `input_tokens` | Run `/compact` before the next heavy turn or verify with a second model. |
+| `PostInvocation` | Shadow or unexpected route | Suffix `-s` or unexpected model family | Verify non-trivial work with a second model. |
+| `PostInvocation` | Thinking collapse | `< 40` thinking chars on `>= 400` non-tool output tokens | Verify the turn before relying on it. |
+
+After the hook injects a warning, it suppresses duplicate warnings for the same alert bucket in that conversation for 30 minutes.
+
+## Quick start
+
+Requirements: Antigravity, Python 3.10 or newer, and macOS, Linux, or WSL (required for locking files with `fcntl`).
+
+```bash
+git clone https://github.com/crdandre/keep-neon-smart.git
+cd keep-neon-smart
+./install.sh
+```
+
+`install.sh` atomically merges a `keep-neon-smart` entry into `~/.gemini/config/hooks.json` while preserving all existing user hooks. Preview the edit with `./install.sh --dry-run` or remove the hook with `./install.sh --uninstall`.
+
+## Checking session telemetry
+
+After every `PostInvocation` event, the hook appends one JSON line to `~/.local/state/keep-neon-smart/telemetry.jsonl`. Run the built-in reporter to inspect recent sessions:
+
+```bash
+python3 keep_neon_smart.py --report --days 7
+python3 keep_neon_smart.py --report --days 30
+python3 keep_neon_smart.py --report --days 0
+```
+
+Pass `--days 0` to include all recorded turns. Sample 30-day output:
 
 ```text
 Keep Neon Smart Telemetry Report (~/.local/state/keep-neon-smart/telemetry.jsonl, window=30d)
@@ -26,46 +62,14 @@ Keep Neon Smart Telemetry Report (~/.local/state/keep-neon-smart/telemetry.jsonl
   Thinking collapses: 0
 ```
 
-## What it watches
+Two state files are created automatically under `~/.local/state/keep-neon-smart/`:
 
-| Phase | Trigger | Default threshold | What happens |
-| :--- | :--- | :--- | :--- |
-| `PreInvocation` | Oversized inline paste | `>= 40,000` chars | Warns to save large dumps to a file and read via subagent (optional hard block). |
-| `PreInvocation` | Cold resume risk | `>= 45,000` tokens after `>= 10` min idle | Warns to run `/compact` or verify with a second model (optional hard block). |
-| `PostInvocation` | High uncached prefill | `>= 45,000` uncached `input_tokens` | Warns to `/compact` before the next heavy turn or verify with a second model. |
-| `PostInvocation` | Shadow or unexpected route | Suffix `-s` or non-matching model family | Warns and recommends verifying non-trivial work with a second model. |
-| `PostInvocation` | Thinking collapse | `< 40` thinking chars on `>= 400` non-tool output tokens | Warns and recommends verifying the turn before relying on it. |
-
-Alerts deduplicate per conversation with a `30`-minute cooldown per alert bucket so healthy or steady sessions stay quiet.
-
-## Quick start
-
-Requirements: Antigravity, Python 3.10+, and macOS, Linux, or WSL (`fcntl` file locking).
-
-```bash
-git clone https://github.com/crdandre/keep-neon-smart.git
-cd keep-neon-smart
-./install.sh
-```
-
-`install.sh` atomically merges a `keep-neon-smart` entry into `~/.gemini/config/hooks.json` while leaving existing user hooks untouched. Preview without writing via `./install.sh --dry-run`, or remove cleanly via `./install.sh --uninstall`.
-
-## Inspect telemetry
-
-```bash
-python3 keep_neon_smart.py --report --days 7
-python3 keep_neon_smart.py --report --days 30
-python3 keep_neon_smart.py --report --days 0   # all time
-```
-
-Local state files are created automatically:
-
-- `~/.local/state/keep-neon-smart/telemetry.jsonl`: append-only per-turn metrics.
-- `~/.local/state/keep-neon-smart/state.json`: deduplicated alert timestamps and last-logged step per conversation.
+- `telemetry.jsonl`: append-only per-turn counts for tokens, cache reads, model names, thinking length, and triggered alerts.
+- `state.json`: cooldown timestamps for alerts and the most recent logged step index for each conversation.
 
 ## Configuration
 
-Edit `thresholds.json` in place (or set `KEEP_NEON_SMART_CONFIG`, `KEEP_NEON_SMART_LEDGER`, or `KEEP_NEON_SMART_STATE`):
+Edit `thresholds.json` in the repository directory to adjust any cutoff, or override file paths with `KEEP_NEON_SMART_CONFIG`, `KEEP_NEON_SMART_LEDGER`, and `KEEP_NEON_SMART_STATE`.
 
 ```json
 {
@@ -84,15 +88,15 @@ Edit `thresholds.json` in place (or set `KEEP_NEON_SMART_CONFIG`, `KEEP_NEON_SMA
 }
 ```
 
-Set `"block_on_cold_resume": true` or `"block_on_large_paste": true` to terminate a turn instead of injecting a non-blocking warning.
+By default, all checks inject non-blocking warnings. Set `block_on_cold_resume` or `block_on_large_paste` to `true` if you want Antigravity to stop the turn before sending the prompt.
 
 ## Scope and limitations
 
-- **Antigravity only:** Reads Antigravity's `PreInvocation`/`PostInvocation` JSON hook payload, `transcript.jsonl` `PLANNER_RESPONSE` schema, and `injectSteps` API.
-- **Mechanical guard, not a correctness proof:** A warm 15k-token turn can still contain a subtle math or logic error. Pair `keep-neon-smart` with a second-model review for high-stakes work.
-- **Provisional thresholds:** Defaults (`45k` uncached tokens, `10` min idle) are empirical starting points. Tune them in `thresholds.json` using `--report`.
+- **Antigravity only:** The hook reads Antigravity `PreInvocation` and `PostInvocation` payloads, parses `PLANNER_RESPONSE` entries in `transcript.jsonl`, and returns Antigravity `injectSteps` objects.
+- **Mechanical telemetry only:** `keep-neon-smart` checks token, cache, routing, and thinking metrics. Because a short, cached turn can still contain a logic or math error, use manual review or a second model when high-stakes verification is needed.
+- **Empirical defaults:** The default limits (`45,000` uncached tokens and `10` idle minutes) are practical starting values that you can tune in `thresholds.json` from your own `--report` history.
 
-## Development
+## Testing
 
 ```bash
 pytest
