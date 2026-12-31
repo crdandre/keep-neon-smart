@@ -4,7 +4,7 @@
 
 ## Why use it
 
-Response quality in long Antigravity chats with Gemini Neon can drop without raising an error. After an idle break, the prompt cache can expire and force Antigravity to resend tens or hundreds of thousands of uncached tokens on the next turn. Antigravity can also route a turn to a `-s` shadow model, send an oversized paste that fills context immediately, or return a long reply with almost no internal thinking.
+Response quality in long Antigravity chats with Gemini Neon can drop without raising an error. After an idle break, the prompt cache can expire and force Antigravity to resend tens or hundreds of thousands of uncached tokens on the next turn. Antigravity can also route a turn to a `-s` shadow model or return a long reply with almost no internal thinking. Pasting an oversized block of text directly into chat also fills context immediately.
 
 `keep-neon-smart` reports these hidden conditions when they occur so you can adjust your workflow right away:
 
