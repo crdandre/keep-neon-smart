@@ -1,19 +1,25 @@
 # keep-neon-smart
 
-`keep-neon-smart` is a local Antigravity hook that monitors Gemini Neon sessions for context and routing conditions that reduce response quality. It runs before and after each turn, produces no output while a session is within normal limits, and inserts a one-line warning when a configured limit is exceeded.
+`keep-neon-smart` is a local Antigravity hook that monitors Gemini Neon sessions for context and routing conditions that reduce response quality. It runs before and after each turn and produces no output while a session is within normal limits. When a configured limit is exceeded, it injects a system instruction telling the model to open its reply with a one-line warning.
 
 ## Why use it
 
-Response quality in long Antigravity chats with Gemini Neon can drop without raising an error. After an idle break, the prompt cache can expire and force Antigravity to resend tens or hundreds of thousands of uncached tokens on the next turn. Antigravity can also route a turn to a `-s` shadow model or return a long reply with almost no internal thinking. Pasting an oversized block of text directly into chat also fills context immediately.
+Response quality in long Antigravity chats with Gemini Neon can drop without raising an error. Local transcript audits observed internal thinking falling on large uncached prefills, most visibly above roughly 64,000 uncached tokens. The hook also guards against backend regressions, including silent routing to a `-s` shadow model or long replies with almost no internal thinking.
 
-`keep-neon-smart` reports these hidden conditions when they occur so you can adjust your workflow right away:
+Large uncached prefills occur in three common situations:
 
-- Run `/compact` before a heavy reasoning turn when an idle chat has accumulated a large uncached context.
+- **Idle breaks:** Stepping away from a long thread lets the server-side prompt cache expire, forcing Antigravity to resend the full context uncached on the next turn. Because cache lifetime is managed server-side and varies, the default pre-turn check warns after 10 minutes idle when total context reaches 45,000 tokens.
+- **Mid-chat model or tier switches:** Changing model or reasoning level inside an existing thread invalidates the cached prefix.
+- **Oversized pastes:** Pasting a large block of text (40,000 characters or more) directly into chat adds a large uncached input immediately.
+
+`keep-neon-smart` reports these hidden conditions at 45,000 uncached tokens so you have headroom to adjust your workflow:
+
+- Run `/compact` before a heavy reasoning turn when a large chat has been idle long enough for its prompt cache to expire.
 - Move oversized pastes into files and read them through a subagent instead of pasting raw dumps into chat.
-- Inspect an output carefully when Antigravity routes a turn to a `-s` variant or generates a long reply with minimal thinking.
+- Inspect an output carefully when Antigravity routes a turn to a `-s` variant or returns a long reply with minimal thinking.
 - Review local telemetry across days or weeks to count cache misses and calibrate thresholds from recorded data.
 
-The hook uses only standard Python modules, reads local `transcript.jsonl` files, makes no network calls, and adds roughly 20 ms per turn.
+The hook uses only standard Python modules, reads local `transcript.jsonl` files, and makes no network calls. It adds roughly 100 to 150 ms per turn across two local Python invocations, each capped at a 5 s timeout.
 
 ## What it checks
 
@@ -22,10 +28,10 @@ The hook uses only standard Python modules, reads local `transcript.jsonl` files
 | `PreInvocation` | Oversized inline paste | `>= 40,000` chars | Save large dumps to a file and read them through a subagent (can optionally stop the turn). |
 | `PreInvocation` | Cold resume risk | `>= 45,000` total tokens after `>= 10` min idle | Run `/compact` before heavy reasoning or verify with a second model (can optionally stop the turn). |
 | `PostInvocation` | High uncached prefill | `>= 45,000` uncached `input_tokens` | Run `/compact` before the next heavy turn or verify with a second model. |
-| `PostInvocation` | Shadow or unexpected route | Suffix `-s` or unexpected model family | Verify non-trivial work with a second model. |
+| `PostInvocation` | Shadow or unexpected route | Suffix `-s` or unexpected model swap on a Neon request | Verify non-trivial work with a second model. |
 | `PostInvocation` | Thinking collapse | `< 40` thinking chars on `>= 400` non-tool output tokens | Verify the turn before relying on it. |
 
-After the hook injects a warning, it suppresses duplicate warnings for the same alert bucket in that conversation for 30 minutes.
+`PreInvocation` warnings apply to the current reply, while `PostInvocation` warnings apply to the next step or follow-up turn. After the hook injects a warning, it suppresses duplicate warnings for the same alert bucket in that conversation for 30 minutes. Oversized-paste and `-s` suffix checks run on all models, while the remaining checks apply to models matching `neon_model_prefixes`.
 
 ## Quick start
 
@@ -41,7 +47,7 @@ cd keep-neon-smart
 
 ## Checking session telemetry
 
-After every `PostInvocation` event, the hook appends one JSON line to `~/.local/state/keep-neon-smart/telemetry.jsonl`. Run the built-in reporter to inspect recent sessions:
+After each new `PLANNER_RESPONSE` step in `PostInvocation`, the hook appends one JSON line to `~/.local/state/keep-neon-smart/telemetry.jsonl`. It deduplicates repeated callbacks for the same step index and logs every model seen in Antigravity. Run the built-in reporter to inspect recent sessions:
 
 ```bash
 python3 keep_neon_smart.py --report --days 7
@@ -94,7 +100,7 @@ By default, all checks inject non-blocking warnings. Set `block_on_cold_resume` 
 
 - **Antigravity only:** The hook reads Antigravity `PreInvocation` and `PostInvocation` payloads, parses `PLANNER_RESPONSE` entries in `transcript.jsonl`, and returns Antigravity `injectSteps` objects.
 - **Mechanical telemetry only:** `keep-neon-smart` checks token, cache, routing, and thinking metrics. Because a short, cached turn can still contain a logic or math error, use manual review or a second model when high-stakes verification is needed.
-- **Empirical defaults:** The default limits (`45,000` uncached tokens and `10` idle minutes) are practical starting values that you can tune in `thresholds.json` from your own `--report` history.
+- **Empirical defaults:** Prompt-cache lifetime is controlled server-side, and the default limits (`45,000` uncached tokens and `10` idle minutes) are practical starting values that you can tune in `thresholds.json` from your own `--report` history.
 
 ## Testing
 
