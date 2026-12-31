@@ -1,0 +1,18 @@
+{
+  "cold_prefill_tokens": 45000,
+  "idle_minutes_for_cold_resume": 10,
+  "large_paste_chars": 40000,
+  "min_thinking_chars_on_nontrivial": 40,
+  "min_output_tokens_for_thinking_check": 400,
+  "alert_cooldown_minutes": 30,
+  "shadow_model_suffixes": [
+    "-s"
+  ],
+  "neon_model_prefixes": [
+    "gemini-4-neon"
+  ],
+  "block_on_cold_resume": false,
+  "block_on_large_paste": false,
+  "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
+  "state_path": "~/.local/state/keep-neon-smart/state.json"
+}

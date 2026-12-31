@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""Antigravity PreInvocation / PostInvocation hook and telemetry reporter for Neon health.
+
+Tracks per-turn token, cache, model-route, and thinking telemetry from transcript.jsonl,
+stays silent while healthy, and injects deduplicated one-line warnings when mechanical
+degradation thresholds trip (high uncached prefill, idle cold resume, shadow model
+routing, thinking collapse, or oversized raw pastes).
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Iterator
+
+DEFAULT_THRESHOLDS_PATH = Path(__file__).resolve().parent / "thresholds.json"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "cold_prefill_tokens": 45000,
+    "idle_minutes_for_cold_resume": 10,
+    "large_paste_chars": 40000,
+    "min_thinking_chars_on_nontrivial": 40,
+    "min_output_tokens_for_thinking_check": 400,
+    "alert_cooldown_minutes": 30,
+    "shadow_model_suffixes": ["-s"],
+    "neon_model_prefixes": ["gemini-4-neon"],
+    "block_on_cold_resume": False,
+    "block_on_large_paste": False,
+    "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
+    "state_path": "~/.local/state/keep-neon-smart/state.json",
+}
+
+
+def load_config(config_path: Path | None = None) -> dict[str, Any]:
+    path = config_path or Path(os.environ.get("KEEP_NEON_SMART_CONFIG", str(DEFAULT_THRESHOLDS_PATH)))
+    cfg = dict(DEFAULT_CONFIG)
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cfg.update(loaded)
+            else:
+                print(
+                    f"[keep-neon-smart] Warning: config at {path} is not a JSON object; using defaults.",
+                    file=sys.stderr,
+                )
+        except Exception as exc:
+            print(
+                f"[keep-neon-smart] Warning: failed to parse config {path}: {exc}; using defaults.",
+                file=sys.stderr,
+            )
+    if os.environ.get("KEEP_NEON_SMART_LEDGER"):
+        cfg["ledger_path"] = os.environ["KEEP_NEON_SMART_LEDGER"]
+    if os.environ.get("KEEP_NEON_SMART_STATE"):
+        cfg["state_path"] = os.environ["KEEP_NEON_SMART_STATE"]
+    return cfg
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_neon_model(model: str, cfg: dict[str, Any]) -> bool:
+    low = (model or "").strip().lower()
+    if not low:
+        return False
+    prefixes = [str(p).lower() for p in cfg.get("neon_model_prefixes", ["gemini-4-neon"])]
+    return any(low.startswith(prefix) for prefix in prefixes)
+
+
+def is_shadow_route(actual_model: str, requested_model: str, cfg: dict[str, Any]) -> bool:
+    actual = (actual_model or "").strip().lower()
+    requested = (requested_model or "").strip().lower()
+    if not actual:
+        return False
+    suffixes = [str(s).lower() for s in cfg.get("shadow_model_suffixes", ["-s"])]
+    if any(actual.endswith(suffix) for suffix in suffixes):
+        return True
+    if requested and is_neon_model(requested, cfg) and actual != requested:
+        # Allow benign tier-suffix truncation (e.g. gemini-4-neon-high reported as gemini-4-neon)
+        # or sub-variant prefix match when not ending in a shadow suffix.
+        if not actual.startswith(requested) and not requested.startswith(actual):
+            return True
+    return False
+
+
+def read_last_planner_step(transcript_path: str | Path | None) -> dict[str, Any] | None:
+    if not transcript_path:
+        return None
+    path = Path(str(transcript_path)).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        size = path.stat().st_size
+        chunk_bytes = min(size, 262_144)
+        with path.open("rb") as fh:
+            if size > chunk_bytes:
+                fh.seek(size - chunk_bytes)
+            raw = fh.read().decode("utf-8", errors="replace")
+        lines = raw.splitlines()
+        if size > chunk_bytes and lines:
+            lines = lines[1:]
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
+                return obj
+        if size > chunk_bytes:
+            for line in reversed(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
+                    return obj
+    except Exception:
+        return None
+    return None
+
+
+@contextmanager
+def state_lock(state_path: Path) -> Iterator[None]:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_suffix(state_path.suffix + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def load_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {"conversations": {}}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("conversations"), dict):
+            return data
+    except Exception:
+        pass
+    return {"conversations": {}}
+
+
+def save_state(state_path: Path, state: dict[str, Any]) -> None:
+    convs = state.get("conversations", {})
+    if len(convs) > 200:
+        keys = sorted(convs.keys(), key=lambda k: convs[k].get("updated_at", ""))
+        for old_key in keys[:-200]:
+            convs.pop(old_key, None)
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=state_path.name + ".", suffix=".tmp", dir=str(state_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, indent=2) + "\n")
+        os.replace(tmp_name, state_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def append_ledger(ledger_path: Path, record: dict[str, Any]) -> None:
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _mark_and_filter_new_alerts(
+    conv_state: dict[str, Any],
+    alert_keys: list[str],
+    now: datetime,
+    cooldown_minutes: float,
+) -> list[str]:
+    raw_sent = conv_state.get("sent_alerts")
+    sent_map: dict[str, str] = {}
+    if isinstance(raw_sent, dict):
+        sent_map = {str(k): str(v) for k, v in raw_sent.items()}
+    elif isinstance(raw_sent, list):
+        sent_map = {str(k): now.isoformat() for k in raw_sent}
+
+    cooldown = timedelta(minutes=cooldown_minutes)
+    fresh: list[str] = []
+    for key in alert_keys:
+        prev = parse_iso_utc(sent_map.get(key))
+        if prev is None or (cooldown_minutes > 0 and (now - prev) >= cooldown):
+            fresh.append(key)
+            sent_map[key] = now.isoformat()
+
+    conv_state["sent_alerts"] = sent_map
+    conv_state["updated_at"] = now.isoformat()
+    return fresh
+
+
+def _build_system_inject(fresh_items: list[tuple[str, str]]) -> dict[str, Any]:
+    combined = " ".join(m for _, m in fresh_items)
+    instruction = (
+        "Start your visible reply to the user with a concise 1-line warning "
+        f"summarizing this alert: {combined}"
+    )
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": instruction,
+                    "metadata": {
+                        "source": "keep-neon-smart",
+                        "alerts": ",".join(k for k, _ in fresh_items),
+                    },
+                }
+            }
+        ]
+    }
+
+
+def handle_pre_invocation(
+    event: dict[str, Any],
+    cfg: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    conv_id = str(event.get("conversationId") or "unknown")
+    model_name = str(event.get("modelName") or "")
+    last_user_input = str(event.get("lastUserInput") or "")
+    transcript_path = event.get("transcriptPath")
+
+    # (alert_key, message, enforce_block)
+    alert_items: list[tuple[str, str, bool]] = []
+
+    paste_limit = int(cfg.get("large_paste_chars", 40000))
+    if len(last_user_input) >= paste_limit:
+        alert_items.append(
+            (
+                f"large_paste:{len(last_user_input) // 20000}",
+                f"[Keep Neon Smart] Oversized inline prompt ({len(last_user_input):,} chars >= {paste_limit:,}). "
+                "Save large dumps to a file and read via subagent to avoid context bloat.",
+                bool(cfg.get("block_on_large_paste")),
+            )
+        )
+
+    cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
+    idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 10))
+    last_step = read_last_planner_step(transcript_path)
+    if last_step is not None:
+        step_model = str(last_step.get("model") or model_name)
+        if is_neon_model(step_model, cfg) or is_neon_model(model_name, cfg):
+            in_tok = int(last_step.get("input_tokens") or 0)
+            cache_tok = int(last_step.get("cache_read_tokens") or 0)
+            total_ctx = in_tok + cache_tok
+            created = parse_iso_utc(last_step.get("created_at"))
+            idle_min = ((now - created).total_seconds() / 60.0) if created else 0.0
+            if total_ctx >= cold_limit and idle_min >= idle_limit:
+                bucket = total_ctx // 15000
+                alert_items.append(
+                    (
+                        f"cold_resume_risk:{bucket}",
+                        f"[Keep Neon Smart] Cold resume risk (~{total_ctx:,} tokens after {idle_min:.0f}m idle, "
+                        f"threshold {cold_limit:,}). Recommend /compact before heavy reasoning or verify with a second model.",
+                        bool(cfg.get("block_on_cold_resume")),
+                    )
+                )
+
+    if not alert_items:
+        return {}
+
+    # Evaluate configured hard-blocks BEFORE warning deduplication so retries cannot bypass enforcement.
+    blocking_items = [(k, m) for k, m, blk in alert_items if blk]
+    if blocking_items:
+        return {
+            "injectSteps": [{"errorMessage": {"userMessage": " ".join(m for _, m in blocking_items)}}],
+            "terminationBehavior": "terminate",
+        }
+
+    state_path = Path(str(cfg["state_path"])).expanduser()
+    cooldown_min = float(cfg.get("alert_cooldown_minutes", 30))
+    with state_lock(state_path):
+        state = load_state(state_path)
+        conv_state = state["conversations"].setdefault(conv_id, {})
+        fresh_keys = set(
+            _mark_and_filter_new_alerts(conv_state, [k for k, _, _ in alert_items], now, cooldown_min)
+        )
+        save_state(state_path, state)
+
+    fresh_items = [(k, m) for k, m, _ in alert_items if k in fresh_keys]
+    if not fresh_items:
+        return {}
+
+    return _build_system_inject(fresh_items)
+
+
+def handle_post_invocation(
+    event: dict[str, Any],
+    cfg: dict[str, Any],
+    now: datetime,
+) -> dict[str, Any]:
+    conv_id = str(event.get("conversationId") or "unknown")
+    requested_model = str(event.get("modelName") or "")
+    last_step = read_last_planner_step(event.get("transcriptPath"))
+    if last_step is None:
+        return {}
+
+    raw_step = last_step.get("step_index")
+    step_index = int(raw_step) if raw_step is not None else -1
+    actual_model = str(last_step.get("model") or requested_model)
+    in_tok = int(last_step.get("input_tokens") or 0)
+    cache_tok = int(last_step.get("cache_read_tokens") or 0)
+    total_ctx = in_tok + cache_tok
+    out_tok = int(last_step.get("output_tokens") or 0)
+    has_thinking_field = "thinking" in last_step and last_step.get("thinking") is not None
+    thinking_text = last_step.get("thinking") if has_thinking_field else None
+    thinking_chars: int | None = len(thinking_text) if isinstance(thinking_text, str) else None
+    has_tool_calls = bool(last_step.get("tool_calls"))
+
+    cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
+    # input_tokens tracks uncached prefill separately from cache_read_tokens; count both pure-cold and high-uncached turns.
+    is_cold = cache_tok == 0 or in_tok >= cold_limit
+
+    alert_items: list[tuple[str, str]] = []
+
+    if is_shadow_route(actual_model, requested_model, cfg):
+        alert_items.append(
+            (
+                f"shadow_route:{actual_model}",
+                f"[Keep Neon Smart] Shadow or unexpected model route detected (actual={actual_model}, "
+                f"requested={requested_model or 'unknown'}). Surface a 1-line warning and verify non-trivial work with a second model.",
+            )
+        )
+
+    if is_neon_model(actual_model, cfg) and in_tok >= cold_limit:
+        bucket = in_tok // 15000
+        alert_items.append(
+            (
+                f"cold_prefill_cliff:{bucket}",
+                f"[Keep Neon Smart] High uncached prefill ({in_tok:,} uncached tokens >= {cold_limit:,}). "
+                "Surface a 1-line warning recommending /compact before the next heavy turn or verify with a second model.",
+            )
+        )
+
+    min_out = int(cfg.get("min_output_tokens_for_thinking_check", 400))
+    min_think = int(cfg.get("min_thinking_chars_on_nontrivial", 40))
+    if (
+        is_neon_model(actual_model, cfg)
+        and thinking_chars is not None
+        and not has_tool_calls
+        and out_tok >= min_out
+        and thinking_chars < min_think
+    ):
+        alert_items.append(
+            (
+                f"thinking_collapse:{step_index // 10}",
+                f"[Keep Neon Smart] Thinking collapse detected ({thinking_chars} thinking chars on {out_tok} output tokens). "
+                "Surface a 1-line warning and verify this turn with a second model before relying on it.",
+            )
+        )
+
+    state_path = Path(str(cfg["state_path"])).expanduser()
+    cooldown_min = float(cfg.get("alert_cooldown_minutes", 30))
+    with state_lock(state_path):
+        state = load_state(state_path)
+        conv_state = state["conversations"].setdefault(conv_id, {})
+        if conv_state.get("last_logged_step") == step_index and step_index >= 0:
+            return {}
+
+        record = {
+            "ts": now.isoformat(),
+            "conversation_id": conv_id,
+            "step_index": step_index,
+            "model": actual_model,
+            "requested_model": requested_model,
+            "input_tokens": in_tok,
+            "cache_read_tokens": cache_tok,
+            "total_context": total_ctx,
+            "output_tokens": out_tok,
+            "thinking_chars": thinking_chars,
+            "is_cold": is_cold,
+            "alerts": [k.split(":")[0] for k, _ in alert_items],
+        }
+        ledger_path = Path(str(cfg["ledger_path"])).expanduser()
+        append_ledger(ledger_path, record)
+
+        conv_state["last_logged_step"] = step_index
+        fresh_keys = set(
+            _mark_and_filter_new_alerts(conv_state, [k for k, _ in alert_items], now, cooldown_min)
+        )
+        save_state(state_path, state)
+
+    fresh_items = [(k, m) for k, m in alert_items if k in fresh_keys]
+    if not fresh_items:
+        return {}
+
+    return _build_system_inject(fresh_items)
+
+
+def _percentile(values: list[int], pct: float) -> int:
+    if not values:
+        return 0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, max(0, int(round((pct / 100.0) * (len(ordered) - 1)))))
+    return ordered[idx]
+
+
+def print_report(cfg: dict[str, Any], days: int) -> int:
+    ledger_path = Path(str(cfg["ledger_path"])).expanduser()
+    if not ledger_path.is_file():
+        print(f"No telemetry recorded yet at {ledger_path}")
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
+    rows: list[dict[str, Any]] = []
+    for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if cutoff is not None:
+            ts = parse_iso_utc(row.get("ts"))
+            if ts is not None and ts < cutoff:
+                continue
+        rows.append(row)
+
+    if not rows:
+        print(f"No telemetry entries in the last {days} day(s) at {ledger_path}")
+        return 0
+
+    total = len(rows)
+    cold_rows = [r for r in rows if r.get("is_cold")]
+    cold_over = [r for r in rows if int(r.get("input_tokens") or 0) >= int(cfg["cold_prefill_tokens"])]
+    shadow_hits = [r for r in rows if "shadow_route" in (r.get("alerts") or [])]
+    collapse_hits = [r for r in rows if "thinking_collapse" in (r.get("alerts") or [])]
+    models: dict[str, int] = {}
+    for r in rows:
+        m = str(r.get("model") or "unknown")
+        models[m] = models.get(m, 0) + 1
+
+    cold_inputs = [int(r.get("input_tokens") or 0) for r in cold_rows]
+    think_chars = [int(r["thinking_chars"]) for r in rows if r.get("thinking_chars") is not None]
+
+    print(f"Keep Neon Smart Telemetry Report ({ledger_path}, window={days}d)")
+    print(f"  Turns logged:       {total}")
+    print(f"  Models seen:        {', '.join(f'{k}={v}' for k, v in sorted(models.items()))}")
+    print(f"  Cold/high-uncached: {len(cold_rows)} ({len(cold_over)} >= {cfg['cold_prefill_tokens']:,} uncached tokens)")
+    print(f"  Cold input p50/p95: {_percentile(cold_inputs, 50):,} / {_percentile(cold_inputs, 95):,}")
+    print(f"  Thinking p50/p95:   {_percentile(think_chars, 50):,} / {_percentile(think_chars, 95):,} chars")
+    print(f"  Shadow routes:      {len(shadow_hits)}")
+    print(f"  Thinking collapses: {len(collapse_hits)}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Antigravity Keep Neon Smart hook and telemetry reporter.")
+    parser.add_argument("--report", action="store_true", help="Print summary report from the telemetry ledger.")
+    parser.add_argument("--days", type=int, default=7, help="Report window in days (0 = all time, default: 7).")
+    parser.add_argument("--config", default="", help="Optional path to thresholds.json.")
+    args = parser.parse_args()
+
+    cfg = load_config(Path(args.config) if args.config else None)
+    if args.report:
+        return print_report(cfg, args.days)
+
+    raw = sys.stdin.read()
+    if not raw.strip():
+        print("{}")
+        return 0
+    try:
+        event = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        print(f"[keep-neon-smart] Warning: invalid hook JSON on stdin: {exc}", file=sys.stderr)
+        print("{}")
+        return 0
+
+    now = datetime.now(timezone.utc)
+    hook_event = str(event.get("hookEventName") or "")
+    if hook_event == "PreInvocation":
+        out = handle_pre_invocation(event, cfg, now)
+    elif hook_event == "PostInvocation":
+        out = handle_post_invocation(event, cfg, now)
+    else:
+        print(f"[keep-neon-smart] Warning: unhandled hookEventName '{hook_event}'", file=sys.stderr)
+        out = {}
+
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
