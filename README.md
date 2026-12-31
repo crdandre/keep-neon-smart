@@ -1,5 +1,9 @@
 # keep-neon-smart
 
+<p align="center">
+  <img src="assets/banner.jpg" alt="Using keep-neon-smart vs not using keep-neon-smart" width="480">
+</p>
+
 `keep-neon-smart` is a local Antigravity hook that monitors Gemini Neon sessions for context and routing conditions that reduce response quality. It runs before and after each turn and produces no output while a session is within normal limits. When a configured limit is exceeded, it injects a system instruction telling the model to open its reply with a one-line warning.
 
 ## Why use it
