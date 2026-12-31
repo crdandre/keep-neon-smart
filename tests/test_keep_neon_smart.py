@@ -24,13 +24,17 @@ def _load_module():
 def _base_cfg(tmp_path: Path) -> dict:
     return {
         "cold_prefill_tokens": 45000,
+        "max_context_tokens": 250000,
         "idle_minutes_for_cold_resume": 35,
         "large_paste_chars": 40000,
         "min_thinking_chars_on_nontrivial": 40,
         "min_output_tokens_for_thinking_check": 400,
+        "min_content_chars_for_omitted_thinking_check": 1600,
+        "max_output_to_content_ratio_for_omitted_thinking": 1.05,
         "alert_cooldown_minutes": 30,
         "shadow_model_suffixes": ["-s"],
         "neon_model_prefixes": ["gemini-4-neon"],
+        "warn_on_non_neon_model": False,
         "block_on_cold_resume": False,
         "block_on_large_paste": False,
         "ledger_path": str(tmp_path / "telemetry.jsonl"),
@@ -378,3 +382,262 @@ def test_cli_stdin_and_report_smoke(tmp_path: Path) -> None:
     )
     assert rep.returncode == 0, rep.stderr
     assert "No telemetry recorded yet" in rep.stdout
+
+
+def test_mid_chat_switch_off_neon_caught_at_any_context_and_deduplicated(tmp_path: Path) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    now = datetime(2026, 12, 31, 23, 30, tzinfo=timezone.utc)
+    tx = tmp_path / "transcript.jsonl"
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now.isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2000,
+                "cache_read_tokens": 8000,
+                "output_tokens": 300,
+                "thinking": "Healthy reasoning." * 5,
+            }
+        ],
+    )
+    # Log the Neon step first so PostInvocation knows the prior model.
+    assert mod.handle_post_invocation(
+        {
+            "hookEventName": "PostInvocation",
+            "conversationId": "c-offneon",
+            "modelName": "gemini-4-neon-xhigh",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    ) == {}
+
+    # PreInvocation catches switch from Neon to Helium even below 45k tokens.
+    pre = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-offneon",
+            "modelName": "gemini-helium-high",
+            "lastUserInput": "Continue",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(seconds=30),
+    )
+    msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Session switched off Neon" in msg
+    assert "gemini-4-neon-xhigh to gemini-helium-high" in msg
+
+    # PostInvocation on the resulting Helium step logs the alert in telemetry and deduplicates the warning.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(seconds=40)).isoformat(),
+                "model": "gemini-helium-high",
+                "input_tokens": 11000,
+                "cache_read_tokens": 0,
+                "output_tokens": 300,
+                "thinking": "Helium step." * 4,
+            }
+        ],
+    )
+    post = mod.handle_post_invocation(
+        {
+            "hookEventName": "PostInvocation",
+            "conversationId": "c-offneon",
+            "modelName": "gemini-helium-high",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(seconds=40),
+    )
+    assert post == {}
+    rows = [json.loads(line) for line in (tmp_path / "telemetry.jsonl").read_text().splitlines()]
+    assert "model_switched_off_neon" in rows[-1]["alerts"]
+
+    # If PreInvocation did not see the switch (e.g. runtime swap during step), PostInvocation still catches it.
+    tx2 = tmp_path / "transcript2.jsonl"
+    _write_transcript(
+        tx2,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now.isoformat(),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 1500,
+                "cache_read_tokens": 5000,
+                "output_tokens": 200,
+                "thinking": "Ok." * 20,
+            }
+        ],
+    )
+    mod.handle_post_invocation(
+        {"hookEventName": "PostInvocation", "conversationId": "c-postonly", "modelName": "gemini-4-neon-high", "transcriptPath": str(tx2)},
+        cfg,
+        now,
+    )
+    _write_transcript(
+        tx2,
+        [
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(seconds=20)).isoformat(),
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 8000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+                "thinking": "Ok." * 20,
+            }
+        ],
+    )
+    post2 = mod.handle_post_invocation(
+        {"hookEventName": "PostInvocation", "conversationId": "c-postonly", "modelName": "gemini-helium-xhigh", "transcriptPath": str(tx2)},
+        cfg,
+        now + timedelta(seconds=20),
+    )
+    assert "Session switched off Neon" in post2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_omitted_thinking_ratio_catches_zero_thinking_without_false_alarming_normal_summaries(tmp_path: Path) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    now = datetime(2026, 12, 31, 23, 35, tzinfo=timezone.utc)
+    tx = tmp_path / "transcript.jsonl"
+
+    # Normal omitted thought-summary reply with hidden thinking tokens (ratio 679 / (1916/4) = 1.42 > 1.05): silent.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now.isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2800,
+                "cache_read_tokens": 180000,
+                "output_tokens": 679,
+                "content": "a" * 1916,
+            }
+        ],
+    )
+    assert mod.handle_post_invocation(
+        {"hookEventName": "PostInvocation", "conversationId": "c-omit", "modelName": "gemini-4-neon-xhigh", "transcriptPath": str(tx)},
+        cfg,
+        now,
+    ) == {}
+
+    # True 0-thinking reply where thinking key is omitted by protobuf (ratio 500 / (2000/4) = 1.00 <= 1.05): triggers.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 12,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(seconds=20)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2800,
+                "cache_read_tokens": 180000,
+                "output_tokens": 500,
+                "content": "b" * 2000,
+            }
+        ],
+    )
+    res = mod.handle_post_invocation(
+        {"hookEventName": "PostInvocation", "conversationId": "c-omit", "modelName": "gemini-4-neon-xhigh", "transcriptPath": str(tx)},
+        cfg,
+        now + timedelta(seconds=20),
+    )
+    msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Possible 0-thinking collapse" in msg
+    assert "second model" in msg
+
+
+def test_warm_context_bloat_ceiling_and_opt_in_non_neon_model_warning(tmp_path: Path) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    now = datetime(2026, 12, 31, 23, 40, tzinfo=timezone.utc)
+    tx = tmp_path / "transcript.jsonl"
+
+    # Warm turn >= 250k total context triggers context_bloat even when uncached input is tiny.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 30,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now.isoformat(),
+                "model": "gemini-4-neon-high",
+                "input_tokens": 2500,
+                "cache_read_tokens": 255000,
+                "output_tokens": 500,
+                "thinking": "Full reasoning." * 10,
+            }
+        ],
+    )
+    bloat = mod.handle_post_invocation(
+        {"hookEventName": "PostInvocation", "conversationId": "c-bloat", "modelName": "gemini-4-neon-high", "transcriptPath": str(tx)},
+        cfg,
+        now,
+    )
+    assert "Large conversation context" in bloat["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Turn-0 Helium start stays silent by default.
+    pre_default = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-turn0",
+            "modelName": "gemini-helium-xhigh",
+            "lastUserInput": "Hello",
+            "transcriptPath": str(tmp_path / "missing.jsonl"),
+        },
+        cfg,
+        now,
+    )
+    assert pre_default == {}
+
+    # With warn_on_non_neon_model enabled, Turn-0 Helium triggers once and deduplicates on PostInvocation.
+    cfg_strict = dict(cfg, warn_on_non_neon_model=True)
+    pre_strict = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-turn0",
+            "modelName": "gemini-helium-xhigh",
+            "lastUserInput": "Hello",
+            "transcriptPath": str(tmp_path / "missing.jsonl"),
+        },
+        cfg_strict,
+        now,
+    )
+    assert "Running on non-Neon model (gemini-helium-xhigh)" in pre_strict["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    tx_h = tmp_path / "transcript_h.jsonl"
+    _write_transcript(
+        tx_h,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(seconds=10)).isoformat(),
+                "model": "gemini-helium-xhigh",
+                "input_tokens": 5000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+                "thinking": "Ok." * 20,
+            }
+        ],
+    )
+    post_strict = mod.handle_post_invocation(
+        {"hookEventName": "PostInvocation", "conversationId": "c-turn0", "modelName": "gemini-helium-xhigh", "transcriptPath": str(tx_h)},
+        cfg_strict,
+        now + timedelta(seconds=10),
+    )
+    assert post_strict == {}

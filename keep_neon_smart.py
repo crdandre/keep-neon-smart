@@ -23,13 +23,17 @@ DEFAULT_THRESHOLDS_PATH = Path(__file__).resolve().parent / "thresholds.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "cold_prefill_tokens": 45000,
+    "max_context_tokens": 250000,
     "idle_minutes_for_cold_resume": 35,
     "large_paste_chars": 40000,
     "min_thinking_chars_on_nontrivial": 40,
     "min_output_tokens_for_thinking_check": 400,
+    "min_content_chars_for_omitted_thinking_check": 1600,
+    "max_output_to_content_ratio_for_omitted_thinking": 1.05,
     "alert_cooldown_minutes": 30,
     "shadow_model_suffixes": ["-s"],
     "neon_model_prefixes": ["gemini-4-neon"],
+    "warn_on_non_neon_model": False,
     "block_on_cold_resume": False,
     "block_on_large_paste": False,
     "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
@@ -96,6 +100,32 @@ def is_model_switch_cold(prev_model: str, next_model: str, cfg: dict[str, Any]) 
     if prev_norm in prefixes and next_norm.startswith(prev_norm + "-"):
         return False
     return True
+
+
+def is_model_switched_off_neon(prev_model: str, next_model: str, cfg: dict[str, Any]) -> bool:
+    prev_norm = (prev_model or "").strip().lower()
+    next_norm = (next_model or "").strip().lower()
+    if not prev_norm or not next_norm or prev_norm == next_norm:
+        return False
+    return is_neon_model(prev_norm, cfg) and not is_neon_model(next_norm, cfg)
+
+
+def is_omitted_thinking_collapse(
+    thinking_chars: int | None,
+    has_tool_calls: bool,
+    out_tok: int,
+    content_chars: int,
+    cfg: dict[str, Any],
+) -> bool:
+    if thinking_chars is not None or has_tool_calls:
+        return False
+    min_out = int(cfg.get("min_output_tokens_for_thinking_check", 400))
+    min_content = int(cfg.get("min_content_chars_for_omitted_thinking_check", 1600))
+    max_ratio = float(cfg.get("max_output_to_content_ratio_for_omitted_thinking", 1.05))
+    if max_ratio <= 0 or out_tok < min_out or content_chars < min_content:
+        return False
+    est_content_tokens = content_chars / 4.0
+    return (out_tok / est_content_tokens) <= max_ratio
 
 
 def is_shadow_route(actual_model: str, requested_model: str, cfg: dict[str, Any]) -> bool:
@@ -284,10 +314,21 @@ def handle_pre_invocation(
     cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
     idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 35))
     last_step = read_last_planner_step(transcript_path)
+    switched_off_neon = False
     if last_step is not None:
         prev_model = str(last_step.get("model") or "").strip()
+        if is_model_switched_off_neon(prev_model, model_name, cfg):
+            switched_off_neon = True
+            alert_items.append(
+                (
+                    f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
+                    f"[Keep Neon Smart] Session switched off Neon ({prev_model} to {model_name.strip()}). "
+                    "Confirm this model change was intentional before continuing.",
+                    False,
+                )
+            )
         step_model = prev_model or model_name
-        if is_neon_model(step_model, cfg) or is_neon_model(model_name, cfg):
+        if not switched_off_neon and (is_neon_model(step_model, cfg) or is_neon_model(model_name, cfg)):
             in_tok = int(last_step.get("input_tokens") or 0)
             cache_tok = int(last_step.get("cache_read_tokens") or 0)
             total_ctx = in_tok + cache_tok
@@ -315,6 +356,21 @@ def handle_pre_invocation(
                                 bool(cfg.get("block_on_cold_resume")),
                             )
                         )
+
+    if (
+        bool(cfg.get("warn_on_non_neon_model"))
+        and not switched_off_neon
+        and model_name.strip()
+        and not is_neon_model(model_name, cfg)
+    ):
+        alert_items.append(
+            (
+                f"non_neon_model:{model_name.strip().lower()}",
+                f"[Keep Neon Smart] Running on non-Neon model ({model_name.strip()}) while "
+                "warn_on_non_neon_model is enabled. Check your model selector or CreateConversation model ID.",
+                False,
+            )
+        )
 
     if not alert_items:
         return {}
@@ -365,15 +421,21 @@ def handle_post_invocation(
     has_thinking_field = "thinking" in last_step and last_step.get("thinking") is not None
     thinking_text = last_step.get("thinking") if has_thinking_field else None
     thinking_chars: int | None = len(thinking_text) if isinstance(thinking_text, str) else None
+    content_text = last_step.get("content")
+    content_chars = len(content_text) if isinstance(content_text, str) else 0
     has_tool_calls = bool(last_step.get("tool_calls"))
 
     cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
+    max_ctx_limit = int(cfg.get("max_context_tokens", 250000))
     # input_tokens tracks uncached prefill separately from cache_read_tokens; count both pure-cold and high-uncached turns.
     is_cold = cache_tok == 0 or in_tok >= cold_limit
 
     alert_items: list[tuple[str, str]] = []
+    shadow_hit = False
+    cold_hit = False
 
     if is_shadow_route(actual_model, requested_model, cfg):
+        shadow_hit = True
         alert_items.append(
             (
                 f"shadow_route:{actual_model}",
@@ -383,12 +445,23 @@ def handle_post_invocation(
         )
 
     if is_neon_model(actual_model, cfg) and in_tok >= cold_limit:
+        cold_hit = True
         bucket = in_tok // 15000
         alert_items.append(
             (
                 f"cold_prefill_cliff:{bucket}",
                 f"[Keep Neon Smart] High uncached prefill ({in_tok:,} uncached tokens >= {cold_limit:,}). "
                 "Surface a 1-line warning recommending /compact before the next heavy turn.",
+            )
+        )
+
+    if is_neon_model(actual_model, cfg) and not cold_hit and max_ctx_limit > 0 and total_ctx >= max_ctx_limit:
+        ctx_bucket = total_ctx // 50000
+        alert_items.append(
+            (
+                f"context_bloat:{ctx_bucket}",
+                f"[Keep Neon Smart] Large conversation context (~{total_ctx:,} total tokens >= {max_ctx_limit:,}). "
+                "Surface a 1-line warning recommending /compact soon to avoid cache resets and oversized cold prefills.",
             )
         )
 
@@ -408,6 +481,16 @@ def handle_post_invocation(
                 "Surface a 1-line warning and verify this turn with a second model before relying on it.",
             )
         )
+    elif is_neon_model(actual_model, cfg) and is_omitted_thinking_collapse(
+        thinking_chars, has_tool_calls, out_tok, content_chars, cfg
+    ):
+        alert_items.append(
+            (
+                f"thinking_collapse:{step_index // 10}",
+                f"[Keep Neon Smart] Possible 0-thinking collapse (thinking omitted, output_tokens={out_tok} "
+                f"vs ~{content_chars // 4} content tokens). Surface a 1-line warning and verify this turn with a second model before relying on it.",
+            )
+        )
 
     state_path = Path(str(cfg["state_path"])).expanduser()
     cooldown_min = float(cfg.get("alert_cooldown_minutes", 30))
@@ -416,6 +499,33 @@ def handle_post_invocation(
         conv_state = state["conversations"].setdefault(conv_id, {})
         if conv_state.get("last_logged_step") == step_index and step_index >= 0:
             return {}
+
+        prev_logged_model = str(conv_state.get("last_model") or "").strip()
+        switched_off_neon = False
+        if not shadow_hit and is_model_switched_off_neon(prev_logged_model, actual_model, cfg):
+            switched_off_neon = True
+            alert_items.append(
+                (
+                    f"model_switched_off_neon:{prev_logged_model.lower()}->{actual_model.strip().lower()}",
+                    f"[Keep Neon Smart] Session switched off Neon ({prev_logged_model} to {actual_model.strip()}). "
+                    "Surface a 1-line warning to confirm this model change was intentional.",
+                )
+            )
+
+        if (
+            bool(cfg.get("warn_on_non_neon_model"))
+            and not shadow_hit
+            and not switched_off_neon
+            and actual_model.strip()
+            and not is_neon_model(actual_model, cfg)
+        ):
+            alert_items.append(
+                (
+                    f"non_neon_model:{actual_model.strip().lower()}",
+                    f"[Keep Neon Smart] Turn ran on non-Neon model ({actual_model.strip()}) while "
+                    "warn_on_non_neon_model is enabled. Check your model selector or CreateConversation model ID.",
+                )
+            )
 
         record = {
             "ts": now.isoformat(),
@@ -435,6 +545,8 @@ def handle_post_invocation(
         append_ledger(ledger_path, record)
 
         conv_state["last_logged_step"] = step_index
+        if actual_model.strip():
+            conv_state["last_model"] = actual_model.strip()
         fresh_keys = set(
             _mark_and_filter_new_alerts(conv_state, [k for k, _ in alert_items], now, cooldown_min)
         )
@@ -485,6 +597,8 @@ def print_report(cfg: dict[str, Any], days: int) -> int:
     cold_rows = [r for r in rows if r.get("is_cold")]
     cold_over = [r for r in rows if int(r.get("input_tokens") or 0) >= int(cfg["cold_prefill_tokens"])]
     shadow_hits = [r for r in rows if "shadow_route" in (r.get("alerts") or [])]
+    off_neon_hits = [r for r in rows if "model_switched_off_neon" in (r.get("alerts") or [])]
+    bloat_hits = [r for r in rows if "context_bloat" in (r.get("alerts") or [])]
     collapse_hits = [r for r in rows if "thinking_collapse" in (r.get("alerts") or [])]
     models: dict[str, int] = {}
     for r in rows:
@@ -501,6 +615,8 @@ def print_report(cfg: dict[str, Any], days: int) -> int:
     print(f"  Cold input p50/p95: {_percentile(cold_inputs, 50):,} / {_percentile(cold_inputs, 95):,}")
     print(f"  Thinking p50/p95:   {_percentile(think_chars, 50):,} / {_percentile(think_chars, 95):,} chars")
     print(f"  Shadow routes:      {len(shadow_hits)}")
+    print(f"  Off-Neon switches:  {len(off_neon_hits)}")
+    print(f"  Context bloat hits: {len(bloat_hits)}")
     print(f"  Thinking collapses: {len(collapse_hits)}")
     return 0
 

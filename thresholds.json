@@ -1,9 +1,12 @@
 {
   "cold_prefill_tokens": 45000,
+  "max_context_tokens": 250000,
   "idle_minutes_for_cold_resume": 35,
   "large_paste_chars": 40000,
   "min_thinking_chars_on_nontrivial": 40,
   "min_output_tokens_for_thinking_check": 400,
+  "min_content_chars_for_omitted_thinking_check": 1600,
+  "max_output_to_content_ratio_for_omitted_thinking": 1.05,
   "alert_cooldown_minutes": 30,
   "shadow_model_suffixes": [
     "-s"
@@ -11,6 +14,7 @@
   "neon_model_prefixes": [
     "gemini-4-neon"
   ],
+  "warn_on_non_neon_model": false,
   "block_on_cold_resume": false,
   "block_on_large_paste": false,
   "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
