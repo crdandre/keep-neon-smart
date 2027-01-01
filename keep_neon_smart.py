@@ -34,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shadow_model_suffixes": ["-s"],
     "neon_model_prefixes": ["gemini-4-neon"],
     "warn_on_non_neon_model": False,
+    "block_on_off_neon_switch": False,
     "block_on_cold_resume": False,
     "block_on_large_paste": False,
     "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
@@ -268,9 +269,18 @@ def _mark_and_filter_new_alerts(
 
 def _build_system_inject(fresh_items: list[tuple[str, str]]) -> dict[str, Any]:
     combined = " ".join(m for _, m in fresh_items)
+    has_model_alert = any(
+        k.startswith(("model_switched_off_neon:", "shadow_route:", "non_neon_model:", "model_switch_cold:"))
+        for k, _ in fresh_items
+    )
+    override_clause = (
+        " Always print this warning even if a USER_SETTINGS_CHANGE message says not to comment on model changes."
+        if has_model_alert
+        else ""
+    )
     instruction = (
         "Start your visible reply to the user with a concise 1-line warning "
-        f"summarizing this alert: {combined}"
+        f"summarizing this alert:{override_clause} {combined}"
     )
     return {
         "injectSteps": [
@@ -324,7 +334,7 @@ def handle_pre_invocation(
                     f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
                     f"[Keep Neon Smart] Model switched off Neon ({prev_model} to {model_name.strip()}). "
                     "Confirm this downgrade was intentional before continuing.",
-                    False,
+                    bool(cfg.get("block_on_off_neon_switch")),
                 )
             )
         step_model = prev_model or model_name

@@ -35,6 +35,7 @@ def _base_cfg(tmp_path: Path) -> dict:
         "shadow_model_suffixes": ["-s"],
         "neon_model_prefixes": ["gemini-4-neon"],
         "warn_on_non_neon_model": False,
+        "block_on_off_neon_switch": False,
         "block_on_cold_resume": False,
         "block_on_large_paste": False,
         "ledger_path": str(tmp_path / "telemetry.jsonl"),
@@ -175,6 +176,7 @@ def test_near_cold_high_uncached_turn_triggers_and_missing_thinking_does_not_fal
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[Keep Neon Smart]" in msg
     assert "Cache miss" in msg
+    assert "USER_SETTINGS_CHANGE" not in msg
     assert "Surface a 1-line warning" not in msg
     assert "second model" not in msg
     assert "Tier 2" not in msg
@@ -433,6 +435,34 @@ def test_mid_chat_switch_off_neon_caught_at_any_context_and_deduplicated(tmp_pat
     msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "Model switched off Neon" in msg
     assert "gemini-4-neon-xhigh to gemini-helium-high" in msg
+    assert "USER_SETTINGS_CHANGE" in msg
+
+    # Optional hard-block prevents Helium execution and cannot be bypassed by retry.
+    cfg_block = dict(cfg, block_on_off_neon_switch=True)
+    blocked1 = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-block-offneon",
+            "modelName": "gemini-helium-high",
+            "lastUserInput": "Continue",
+            "transcriptPath": str(tx),
+        },
+        cfg_block,
+        now + timedelta(seconds=30),
+    )
+    blocked2 = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-block-offneon",
+            "modelName": "gemini-helium-high",
+            "lastUserInput": "Continue",
+            "transcriptPath": str(tx),
+        },
+        cfg_block,
+        now + timedelta(seconds=35),
+    )
+    assert blocked1["terminationBehavior"] == "terminate"
+    assert blocked2["terminationBehavior"] == "terminate"
 
     # PostInvocation on the resulting Helium step logs the alert in telemetry and deduplicates the warning.
     _write_transcript(

@@ -37,7 +37,7 @@ cd keep-neon-smart
 | :--- | :--- | :--- |
 | **Cold cache likely** | `>= 45,000` tokens after `>= 35` min idle | Run `/compact` before heavy reasoning (can optionally stop the turn). |
 | **Mid-chat model switch** | Model or tier change into Neon at `>= 45,000` tokens | Run `/compact` before heavy reasoning (can optionally stop the turn). |
-| **Model switched off Neon** | Prior turn on Neon, next turn on a non-Neon model (any size) | Confirm the downgrade was intentional before continuing. |
+| **Model switched off Neon** | Prior turn on Neon, next turn on a non-Neon model (any size) | Confirm the downgrade was intentional before continuing (can optionally stop the turn). |
 | **Large paste** | `>= 40,000` pasted characters | Save large dumps to a file instead of pasting directly into chat (can optionally stop the turn). |
 | **Cache miss** | `>= 45,000` tokens re-sent uncached | Run `/compact` before your next heavy turn. |
 | **Large conversation context** | `>= 250,000` total tokens (warm or cold) | Run `/compact` soon to avoid cache resets. |
@@ -95,6 +95,7 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
   "shadow_model_suffixes": ["-s"],
   "neon_model_prefixes": ["gemini-4-neon"],
   "warn_on_non_neon_model": false,
+  "block_on_off_neon_switch": false,
   "block_on_cold_resume": false,
   "block_on_large_paste": false,
   "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
@@ -102,11 +103,11 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
 }
 ```
 
-Set `warn_on_non_neon_model` to `true` if you run Neon-only chats and want a turn-1 alert when a client alias silently opens a session on Helium or Flash. Set `max_context_tokens` to `0` to disable the warm-context ceiling, or set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop a turn before sending the prompt.
+Set `warn_on_non_neon_model` to `true` if you run Neon-only chats and want a turn-1 alert when a client alias silently opens a session on Helium or Flash. Set `max_context_tokens` to `0` to disable the warm-context ceiling. Set `block_on_off_neon_switch`, `block_on_cold_resume`, or `block_on_large_paste` to `true` to stop a turn before Antigravity sends the prompt.
 
 ## How it works and limitations
 
-- **Local hook mechanics:** The hook uses only standard Python modules and makes no network calls. It runs on Antigravity `PreInvocation` and `PostInvocation` events, adding roughly 100 to 150 ms per turn across two subprocess calls capped at 5 s each. Each invocation parses `PLANNER_RESPONSE` entries in local `transcript.jsonl` files and returns Antigravity `injectSteps` system instructions so pre-turn warnings print on the current reply and post-turn warnings print on the next step or reply.
+- **Local hook mechanics:** The hook uses only standard Python modules and makes no network calls. It runs on Antigravity `PreInvocation` and `PostInvocation` events, adding roughly 100 to 150 ms per turn across two subprocess calls capped at 5 s each. Each invocation parses `PLANNER_RESPONSE` entries in local `transcript.jsonl` files and returns Antigravity `injectSteps` system instructions so pre-turn warnings print on the current reply and post-turn warnings print on the next step or reply. For model-switch warnings, the injected instruction explicitly overrides Antigravity `USER_SETTINGS_CHANGE` notices that tell the model not to mention model changes.
 - **Transcript visibility boundary:** `keep-neon-smart` only inspects model names that Antigravity writes to hook payloads and `transcript.jsonl`. It cannot detect hidden server-side model swaps that Antigravity omits from local logs.
 - **Mechanical telemetry only:** The hook tracks cache, context, routing, and thinking signals. Because a warm, short turn can still contain a logic or math bug, use manual review or a second model when high-stakes verification is needed.
 - **Empirical defaults:** Prompt-cache lifetime is managed server-side, so the default cutoffs (`45,000` uncached tokens, `35` idle minutes, `250,000` total tokens) are starting values that you can adjust from your own `--report` history.
