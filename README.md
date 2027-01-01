@@ -4,7 +4,7 @@
   <img src="assets/banner.jpg" alt="Using keep-neon-smart vs not using keep-neon-smart" width="480">
 </p>
 
-`keep-neon-smart` is a local Antigravity hook that watches Gemini Neon chats for cache misses, silent model downgrades, context bloat, and 0-thinking replies. It stays quiet while a session is healthy and appends a one-line footer at the end of a reply once per degradation episode, leaving chat notification previews uncluttered.
+`keep-neon-smart` is a local Antigravity hook and read-only transcript scanner that watches Gemini Neon chats for cache misses, silent model downgrades, context bloat, and 0-thinking replies. It stays quiet while a session is healthy and appends a one-line footer at the end of a reply once per degradation episode, leaving chat notification previews uncluttered.
 
 ## Why use it
 
@@ -26,10 +26,11 @@ Requirements: Antigravity, Python 3.10 or newer, and macOS, Linux, or WSL (neede
 ```bash
 git clone https://github.com/crdandre/keep-neon-smart.git
 cd keep-neon-smart
+python3 keep_neon_smart.py --scan --days 7
 ./install.sh
 ```
 
-`install.sh` atomically merges a `keep-neon-smart` entry into `~/.gemini/config/hooks.json` while keeping all existing user hooks intact. Preview the change with `./install.sh --dry-run` or remove it cleanly with `./install.sh --uninstall`.
+Run `python3 keep_neon_smart.py --scan --days 7` (or pass `--scan-dir PATH`) before installing to audit existing Antigravity and subagent transcripts with anonymized session IDs and zero file writes. `install.sh` atomically merges a `keep-neon-smart` entry into `~/.gemini/config/hooks.json` while keeping all existing user hooks intact. Preview the change with `./install.sh --dry-run` or remove it cleanly with `./install.sh --uninstall`.
 
 ## What it checks
 
@@ -49,9 +50,10 @@ Cold-cache, context-bloat, and non-Neon warnings fire once per episode (avoiding
 
 ## Checking session telemetry
 
-Run the built-in reporter anytime to inspect cache misses, model distribution, thinking lengths, and alerts across your local Antigravity sessions:
+Use `--scan` to audit existing `transcript.jsonl` files across all local Antigravity and subagent sessions without modifying state, and use `--report` to summarize live hook telemetry recorded after installation:
 
 ```bash
+python3 keep_neon_smart.py --scan --days 7
 python3 keep_neon_smart.py --report --days 7
 python3 keep_neon_smart.py --report --days 30
 python3 keep_neon_smart.py --report --days 0
@@ -112,14 +114,14 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
 }
 ```
 
-Set `warn_on_non_neon_model` and `block_on_off_neon_switch` to `true` to warn on non-Neon turns and stop visible switches off Neon while still allowing intentional non-Neon chats. Add model prefixes such as `"gemini-4-carbon"` to `allowed_off_neon_prefixes` to suppress switch warnings when you intentionally select another model while still catching silent Helium, Hydrogen, or Flash downgrades. Under that pair, another model can still run on turn 1 or after a mid-turn runtime swap, so open a new chat if a session stays off Neon. Set `block_on_non_neon_model` to `true` only when you want to stop every turn whose payload names a non-Neon model across all Antigravity projects, including Orchestrator and intentional non-Neon chats. Set `max_context_tokens` to `0` to disable the warm-context ceiling, or set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution.
+Set `warn_on_non_neon_model` and `block_on_off_neon_switch` to `true` to warn on non-Neon turns and stop visible switches off Neon while still allowing intentional non-Neon chats. Subagents open a fresh `conversationId`, so set `warn_on_non_neon_model` to `true` (paired with `allowed_off_neon_prefixes`) to catch turn-1 Helium or Hydrogen subagents. Add model prefixes such as `"gemini-4-carbon"` to `allowed_off_neon_prefixes` to suppress switch warnings when you intentionally select another model while still catching silent Helium, Hydrogen, or Flash downgrades. Plan-and-Execute users can also add `"gemini-helium-high"` to `allowed_off_neon_prefixes` so intentional execution blocks stay quiet while `"pro"` redirects to `gemini-helium-tiered-xhigh` still trigger warnings. Under that pair, another model can still run on turn 1 or after a mid-turn runtime swap, so open a new chat if a session stays off Neon. Set `block_on_non_neon_model` to `true` only when you want to stop every turn whose payload names a non-Neon model across all Antigravity projects, including Orchestrator and intentional non-Neon chats. Set `max_context_tokens` to `0` to disable the warm-context ceiling, or set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution.
 
 ## How it works and limitations
 
 - **Local hook mechanics:** The hook uses only standard Python modules and makes no network calls. It runs on Antigravity `PreInvocation` and `PostInvocation` events, adding roughly 100 to 150 ms per turn across two subprocess calls capped at 5 s each. Each invocation parses `PLANNER_RESPONSE` entries in local `transcript.jsonl` files and returns Antigravity `injectSteps` system instructions that append a one-line footer to that immediate reply only (without repeating on background wakeups). For model-switch warnings, the injected instruction explicitly overrides Antigravity `USER_SETTINGS_CHANGE` notices that tell the model not to mention model changes.
 - **Transcript visibility boundary:** `keep-neon-smart` only inspects model names that Antigravity writes to hook payloads and `transcript.jsonl`. It cannot detect hidden server-side model swaps that Antigravity omits from local logs.
-- **Outgoing request boundary:** At `PreInvocation` and `PostInvocation`, `keep-neon-smart` inspects reported model IDs to inject warnings or stop turns, and it does not rewrite outgoing `CreateConversation` or subagent `"pro"` payloads. Pin an explicit Neon model ID in your client settings (or pair with an outgoing client patch) to prevent turn-0 alias redirects.
-- **Mechanical telemetry only:** The hook tracks cache, context, routing, and thinking signals. Because a warm, short turn can still contain a logic or math bug, use manual review or a second model when high-stakes verification is needed.
+- **Outgoing request boundary:** At `PreInvocation` and `PostInvocation`, `keep-neon-smart` inspects reported model IDs to inject warnings or stop turns, and it does not rewrite outgoing request payloads. Main Desktop and CLI chats pass explicit model IDs, whereas Automations, `CreateConversation`, subagents, and workflow files configured with `"pro"` route to `gemini-helium-tiered-xhigh`, so set `inherit` or an explicit Neon ID there.
+- **Mechanical telemetry only:** The hook tracks cache, context, routing, and near-zero thinking drops on non-tool answers rather than gradual thinking reductions on warm tool steps, which you can compare across tiers with `--scan` or `--report`. Because a warm, short turn can still contain a logic or math bug, use manual review or a second model when high-stakes verification is needed.
 - **Empirical defaults:** Prompt-cache lifetime is managed server-side, so the default cutoffs (`45,000` uncached tokens, `35` idle minutes, `250,000` total tokens) are starting values that you can adjust from your own `--report` history.
 
 ## Testing

@@ -1059,3 +1059,109 @@ def test_once_per_episode_dedup_prevents_pre_post_double_fire_bucket_spam_and_al
         now + timedelta(minutes=131),
     )
     assert helium_pre["terminationBehavior"] == "terminate"
+
+
+def test_read_only_scan_summarizes_existing_transcripts_with_anonymized_ids_and_writes_no_state(
+    tmp_path: Path,
+) -> None:
+    cfg_path = tmp_path / "thresholds.json"
+    cfg = _base_cfg(tmp_path)
+    cfg["allowed_off_neon_prefixes"] = ["gemini-4-carbon"]
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    # Session 1: starts on Neon, hits cold prefill + omitted 0-thinking, then switches mid-chat to Helium
+    s1 = tmp_path / "brain" / "secret-uuid-1111" / ".system_generated" / "logs" / "transcript.jsonl"
+    s1.parent.mkdir(parents=True)
+    _write_transcript(
+        s1,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 60000,
+                "cache_read_tokens": 0,
+                "output_tokens": 500,
+                "content": "z" * 2000,
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-helium-high",
+                "input_tokens": 62000,
+                "cache_read_tokens": 0,
+                "output_tokens": 200,
+                "thinking": "Short.",
+            },
+        ],
+    )
+
+    # Session 2: subagent starting directly on gemini-helium-tiered-xhigh ("pro" alias redirect)
+    s2 = tmp_path / "brain" / "secret-uuid-2222" / ".system_generated" / "logs" / "transcript.jsonl"
+    s2.parent.mkdir(parents=True)
+    _write_transcript(
+        s2,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-helium-tiered-xhigh",
+                "input_tokens": 13000,
+                "cache_read_tokens": 0,
+                "output_tokens": 400,
+            }
+        ],
+    )
+
+    # Session 3: allowed Carbon chat (must not count as non-Neon start anomaly)
+    s3 = tmp_path / "brain" / "secret-uuid-3333" / ".system_generated" / "logs" / "transcript.jsonl"
+    s3.parent.mkdir(parents=True)
+    _write_transcript(
+        s3,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": now_iso,
+                "model": "gemini-4-carbon-high",
+                "input_tokens": 4000,
+                "cache_read_tokens": 10000,
+                "output_tokens": 300,
+                "thinking": "Carbon reasoning." * 10,
+            }
+        ],
+    )
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(HOOK_PATH),
+            "--config",
+            str(cfg_path),
+            "--scan",
+            "--scan-dir",
+            str(tmp_path / "brain"),
+            "--days",
+            "7",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout
+    assert "Keep Neon Smart Transcript Scan (read-only, window=7d, sessions=3)" in out
+    assert "Steps scanned:          4" in out
+    assert "High-uncached Neon:     1 step(s) >= 45,000 uncached tokens" in out
+    assert "Mid-chat off-Neon:      1 transition(s) [s-" in out
+    assert "gemini-4-neon-xhigh->gemini-helium-high]" in out
+    assert "Non-Neon start chats:   1 session(s) (gemini-helium-tiered-xhigh=1)" in out
+    assert "Thinking collapses:     1" in out
+    # Raw UUIDs must never leak into anonymized scan output, and no state/ledger files may be created.
+    assert "secret-uuid" not in out
+    assert not Path(cfg["ledger_path"]).exists()
+    assert not Path(cfg["state_path"]).exists()

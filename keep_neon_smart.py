@@ -12,6 +12,7 @@ import argparse
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,15 @@ import tempfile
 from typing import Any, Iterator
 
 DEFAULT_THRESHOLDS_PATH = Path(__file__).resolve().parent / "thresholds.json"
+
+DEFAULT_SCAN_PATTERNS: tuple[str, ...] = (
+    ".gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl",
+    ".gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+    ".gemini/antigravity-ide/brain/*/.system_generated/logs/transcript.jsonl",
+    "Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+    ".config/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+    ".local/share/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+)
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "cold_prefill_tokens": 45000,
@@ -742,14 +752,228 @@ def print_report(cfg: dict[str, Any], days: int) -> int:
     return 0
 
 
+def discover_transcripts(scan_dirs: list[Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    if scan_dirs:
+        for raw_dir in scan_dirs:
+            target = raw_dir.expanduser()
+            candidates: list[Path] = []
+            if target.is_file() and target.name == "transcript.jsonl":
+                candidates = [target]
+            elif target.is_dir():
+                candidates = sorted(target.rglob("transcript.jsonl"))
+            for cand in candidates:
+                resolved = cand.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(cand)
+        return found
+
+    home = Path.home()
+    for pattern in DEFAULT_SCAN_PATTERNS:
+        for cand in sorted(home.glob(pattern)):
+            if not cand.is_file():
+                continue
+            resolved = cand.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(cand)
+    return found
+
+
+def _anon_session_id(path: Path) -> str:
+    parts = path.parts
+    raw_id = str(path.parent)
+    for idx, part in enumerate(parts):
+        if part == "brain" and idx + 1 < len(parts):
+            raw_id = parts[idx + 1]
+            break
+    digest = hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:8]
+    return f"s-{digest}"
+
+
+def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
+    transcripts = discover_transcripts(scan_dirs)
+    if not transcripts:
+        print("No Antigravity transcript.jsonl files found to scan.")
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
+    cutoff_ts = cutoff.timestamp() if cutoff is not None else None
+
+    cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
+    max_ctx_limit = int(cfg.get("max_context_tokens", 250000))
+    min_out = int(cfg.get("min_output_tokens_for_thinking_check", 400))
+    min_think = int(cfg.get("min_thinking_chars_on_nontrivial", 40))
+
+    sessions_matched = 0
+    total_steps = 0
+    models: dict[str, int] = {}
+    model_think: dict[str, list[int]] = {}
+    think_chars: list[int] = []
+    cold_inputs: list[int] = []
+    shadow_count = 0
+    off_neon_events: list[str] = []
+    non_neon_starts: dict[str, int] = {}
+    bloat_steps = 0
+    bloat_sessions = 0
+    collapse_count = 0
+
+    for tx_path in transcripts:
+        if cutoff_ts is not None:
+            try:
+                if tx_path.stat().st_mtime < cutoff_ts:
+                    continue
+            except OSError:
+                continue
+        try:
+            raw_lines = tx_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+
+        dedup_steps: dict[int, dict[str, Any]] = {}
+        unindexed_steps: list[dict[str, Any]] = []
+        order_keys: list[int] = []
+        for line in raw_lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
+                continue
+            if cutoff is not None:
+                created = parse_iso_utc(obj.get("created_at"))
+                if created is not None and created < cutoff:
+                    continue
+            raw_idx = obj.get("step_index")
+            if isinstance(raw_idx, int) and raw_idx >= 0:
+                if raw_idx not in dedup_steps:
+                    order_keys.append(raw_idx)
+                dedup_steps[raw_idx] = obj
+            else:
+                unindexed_steps.append(obj)
+
+        session_steps = [dedup_steps[k] for k in order_keys] + unindexed_steps
+        if not session_steps:
+            continue
+
+        sessions_matched += 1
+        anon_id = _anon_session_id(tx_path)
+        prev_model = ""
+        session_had_bloat = False
+
+        first_model = str(session_steps[0].get("model") or "").strip()
+        if first_model and not is_neon_model(first_model, cfg) and not is_allowed_off_neon(first_model, cfg):
+            non_neon_starts[first_model] = non_neon_starts.get(first_model, 0) + 1
+
+        for step in session_steps:
+            total_steps += 1
+            actual_model = str(step.get("model") or "unknown").strip() or "unknown"
+            models[actual_model] = models.get(actual_model, 0) + 1
+
+            in_tok = int(step.get("input_tokens") or 0)
+            cache_tok = int(step.get("cache_read_tokens") or 0)
+            total_ctx = in_tok + cache_tok
+            out_tok = int(step.get("output_tokens") or 0)
+            has_thinking = "thinking" in step and step.get("thinking") is not None
+            t_text = step.get("thinking") if has_thinking else None
+            t_len: int | None = len(t_text) if isinstance(t_text, str) else None
+            c_text = step.get("content")
+            c_len = len(c_text) if isinstance(c_text, str) else 0
+            has_tools = bool(step.get("tool_calls"))
+
+            vals = model_think.setdefault(actual_model, [])
+            if t_len is not None:
+                vals.append(t_len)
+                think_chars.append(t_len)
+
+            if is_shadow_route(actual_model, "", cfg):
+                shadow_count += 1
+
+            if prev_model and is_model_switched_off_neon(prev_model, actual_model, cfg):
+                off_neon_events.append(f"{anon_id}: {prev_model}->{actual_model}")
+            prev_model = actual_model
+
+            if is_neon_model(actual_model, cfg):
+                if in_tok >= cold_limit:
+                    cold_inputs.append(in_tok)
+                elif max_ctx_limit > 0 and total_ctx >= max_ctx_limit:
+                    bloat_steps += 1
+                    session_had_bloat = True
+
+                if t_len is not None and not has_tools and out_tok >= min_out and t_len < min_think:
+                    collapse_count += 1
+                elif is_omitted_thinking_collapse(t_len, has_tools, out_tok, c_len, cfg):
+                    collapse_count += 1
+
+        if session_had_bloat:
+            bloat_sessions += 1
+
+    if total_steps == 0:
+        print(f"No Antigravity transcript steps found in the last {days} day(s).")
+        return 0
+
+    total_omitted = total_steps - len(think_chars)
+    unique_off = list(dict.fromkeys(off_neon_events))
+    off_samples = ", ".join(unique_off[:5])
+    off_suffix = f" [{off_samples}]" if off_samples else ""
+    non_neon_total = sum(non_neon_starts.values())
+    non_neon_breakdown = ", ".join(f"{k}={v}" for k, v in sorted(non_neon_starts.items()))
+    non_neon_suffix = f" ({non_neon_breakdown})" if non_neon_breakdown else ""
+
+    print(f"Keep Neon Smart Transcript Scan (read-only, window={days}d, sessions={sessions_matched})")
+    print(f"  Steps scanned:          {total_steps:,}")
+    print(f"  Models seen:            {', '.join(f'{k}={v}' for k, v in sorted(models.items()))}")
+    print(
+        f"  High-uncached Neon:     {len(cold_inputs)} step(s) >= {cold_limit:,} uncached tokens "
+        f"(p50/p95: {_format_p50_p95(cold_inputs)})"
+    )
+    print(
+        f"  Thinking p50/p95:       {_format_p50_p95(think_chars, ' chars')} "
+        f"(visible={len(think_chars)}, omitted={total_omitted}, all steps)"
+    )
+    print("  Thinking by model (visible summary chars, all logged steps):")
+    for m in sorted(models):
+        m_total = models[m]
+        m_vals = model_think[m]
+        m_omitted = m_total - len(m_vals)
+        print(
+            f"    {m}: n={m_total}, visible={len(m_vals)}, omitted={m_omitted}, "
+            f"p50/p95={_format_p50_p95(m_vals, ' chars')}"
+        )
+    print(f"  Shadow (-s) routes:     {shadow_count}")
+    print(f"  Mid-chat off-Neon:      {len(off_neon_events)} transition(s){off_suffix}")
+    print(f"  Non-Neon start chats:   {non_neon_total} session(s){non_neon_suffix}")
+    print(f"  Context bloat (>={max_ctx_limit // 1000}k): {bloat_steps} step(s) across {bloat_sessions} session(s)")
+    print(f"  Thinking collapses:     {collapse_count}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Antigravity Keep Neon Smart hook and telemetry reporter.")
     parser.add_argument("--report", action="store_true", help="Print summary report from the telemetry ledger.")
-    parser.add_argument("--days", type=int, default=7, help="Report window in days (0 = all time, default: 7).")
+    parser.add_argument(
+        "--scan",
+        action="store_true",
+        help="Scan local Antigravity transcript.jsonl files without modifying state (read-only).",
+    )
+    parser.add_argument(
+        "--scan-dir",
+        action="append",
+        default=[],
+        help="Directory or transcript.jsonl path to scan with --scan (repeatable).",
+    )
+    parser.add_argument("--days", type=int, default=7, help="Report/scan window in days (0 = all time, default: 7).")
     parser.add_argument("--config", default="", help="Optional path to thresholds.json.")
     args = parser.parse_args()
 
     cfg = load_config(Path(args.config) if args.config else None)
+    if args.scan:
+        return print_scan(cfg, args.days, [Path(p) for p in args.scan_dir])
     if args.report:
         return print_report(cfg, args.days)
 
