@@ -35,6 +35,7 @@ def _base_cfg(tmp_path: Path) -> dict:
         "shadow_model_suffixes": ["-s"],
         "neon_model_prefixes": ["gemini-4-neon"],
         "warn_on_non_neon_model": False,
+        "block_on_non_neon_model": False,
         "block_on_off_neon_switch": False,
         "block_on_cold_resume": False,
         "block_on_large_paste": False,
@@ -674,3 +675,42 @@ def test_warm_context_bloat_ceiling_and_opt_in_non_neon_model_warning(tmp_path: 
         now + timedelta(seconds=10),
     )
     assert post_strict == {}
+
+    # block_on_non_neon_model alone hard-stops Turn 0, Turn 1 switch off Neon, and Turn 2+ Hydrogen/Helium turns.
+    cfg_block_all = dict(cfg, block_on_non_neon_model=True)
+    b_turn0 = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-block-all",
+            "modelName": "gemini-hydrogen-high",
+            "lastUserInput": "Hello",
+            "transcriptPath": str(tmp_path / "missing.jsonl"),
+        },
+        cfg_block_all,
+        now,
+    )
+    assert b_turn0["terminationBehavior"] == "terminate"
+    b_turn1_switch = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-block-all",
+            "modelName": "gemini-hydrogen-high",
+            "lastUserInput": "Continue",
+            "transcriptPath": str(tx),
+        },
+        cfg_block_all,
+        now + timedelta(seconds=5),
+    )
+    assert b_turn1_switch["terminationBehavior"] == "terminate"
+    b_turn2_stay = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-block-all",
+            "modelName": "gemini-helium-xhigh",
+            "lastUserInput": "Continue",
+            "transcriptPath": str(tx_h),
+        },
+        cfg_block_all,
+        now + timedelta(seconds=10),
+    )
+    assert b_turn2_stay["terminationBehavior"] == "terminate"

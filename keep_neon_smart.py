@@ -34,6 +34,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "shadow_model_suffixes": ["-s"],
     "neon_model_prefixes": ["gemini-4-neon"],
     "warn_on_non_neon_model": False,
+    "block_on_non_neon_model": False,
     "block_on_off_neon_switch": False,
     "block_on_cold_resume": False,
     "block_on_large_paste": False,
@@ -323,6 +324,7 @@ def handle_pre_invocation(
 
     cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
     idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 35))
+    block_non_neon = bool(cfg.get("block_on_non_neon_model"))
     last_step = read_last_planner_step(transcript_path)
     switched_off_neon = False
     if last_step is not None:
@@ -334,7 +336,7 @@ def handle_pre_invocation(
                     f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
                     f"[Keep Neon Smart] Model switched off Neon ({prev_model} to {model_name.strip()}). "
                     "Confirm this downgrade was intentional before continuing.",
-                    bool(cfg.get("block_on_off_neon_switch")),
+                    bool(cfg.get("block_on_off_neon_switch")) or block_non_neon,
                 )
             )
         step_model = prev_model or model_name
@@ -368,7 +370,7 @@ def handle_pre_invocation(
                         )
 
     if (
-        bool(cfg.get("warn_on_non_neon_model"))
+        (bool(cfg.get("warn_on_non_neon_model")) or block_non_neon)
         and not switched_off_neon
         and model_name.strip()
         and not is_neon_model(model_name, cfg)
@@ -378,7 +380,7 @@ def handle_pre_invocation(
                 f"non_neon_model:{model_name.strip().lower()}",
                 f"[Keep Neon Smart] Running on non-Neon model ({model_name.strip()}). "
                 "Check your model picker or explicit model ID.",
-                False,
+                block_non_neon,
             )
         )
 

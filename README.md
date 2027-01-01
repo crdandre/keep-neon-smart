@@ -43,7 +43,7 @@ cd keep-neon-smart
 | **Large conversation context** | `>= 250,000` total tokens (warm or cold) | Run `/compact` soon to avoid cache resets. |
 | **Unexpected model route** | Suffix `-s` or unexpected model swap on a Neon request | Double-check non-trivial output with a second model. |
 | **Low or 0-thinking reply** | `< 40` thinking chars on `>= 400` non-tool output tokens, or omitted thinking with `<= 1.05` output-to-content token ratio on `>= 1,600` chars | Double-check the response with a second model. |
-| **Non-Neon model (opt-in)** | `warn_on_non_neon_model: true` on any non-Neon turn | Check your model picker or explicit model ID. |
+| **Non-Neon model (opt-in)** | `warn_on_non_neon_model: true` or `block_on_non_neon_model: true` on any non-Neon turn | Check your model picker or explicit model ID (can optionally stop the turn). |
 
 After the hook injects a warning, it suppresses duplicates for that alert bucket in the same conversation for 30 minutes. Large-paste and `-s` checks apply to all models, while the Neon-specific checks apply to models matching `neon_model_prefixes`.
 
@@ -95,6 +95,7 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
   "shadow_model_suffixes": ["-s"],
   "neon_model_prefixes": ["gemini-4-neon"],
   "warn_on_non_neon_model": false,
+  "block_on_non_neon_model": false,
   "block_on_off_neon_switch": false,
   "block_on_cold_resume": false,
   "block_on_large_paste": false,
@@ -103,7 +104,7 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
 }
 ```
 
-Set `warn_on_non_neon_model` to `true` if you run Neon-only chats and want a turn-1 alert when a client alias silently opens a session on Helium or Flash. Set `max_context_tokens` to `0` to disable the warm-context ceiling. Set `block_on_off_neon_switch`, `block_on_cold_resume`, or `block_on_large_paste` to `true` to stop a turn before Antigravity sends the prompt.
+Set `warn_on_non_neon_model` to `true` for a turn-1 warning on any non-Neon chat, or set `block_on_non_neon_model` to `true` to stop every non-Neon turn before Antigravity sends the prompt. Set `max_context_tokens` to `0` to disable the warm-context ceiling. Set `block_on_off_neon_switch`, `block_on_cold_resume`, or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution.
 
 ## How it works and limitations
 
