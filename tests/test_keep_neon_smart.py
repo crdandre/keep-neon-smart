@@ -174,10 +174,11 @@ def test_near_cold_high_uncached_turn_triggers_and_missing_thinking_does_not_fal
     )
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "[Keep Neon Smart]" in msg
-    assert "High uncached prefill" in msg
+    assert "Cache miss" in msg
+    assert "Surface a 1-line warning" not in msg
     assert "second model" not in msg
     assert "Tier 2" not in msg
-    assert "Thinking collapse" not in msg
+    assert "thinking" not in msg.lower()
     rows = [json.loads(line) for line in (tmp_path / "telemetry.jsonl").read_text().splitlines()]
     assert rows[0]["is_cold"] is True
     assert rows[0]["thinking_chars"] is None
@@ -215,8 +216,8 @@ def test_pre_invocation_warns_once_within_cooldown_and_re_alerts_after_expiry(tm
     step = first["injectSteps"][0]["systemMessage"]
     msg = step["systemMessage"]
     assert "[Keep Neon Smart]" in msg
-    assert "Oversized inline prompt" in msg
-    assert "Cold resume risk" in msg
+    assert "Large paste" in msg
+    assert "Cold cache likely" in msg
     assert "second model" not in msg
     assert step["metadata"]["source"] == "keep-neon-smart"
     # Antigravity protobuf schema requires map<string, string> for metadata (no list values).
@@ -228,7 +229,7 @@ def test_pre_invocation_warns_once_within_cooldown_and_re_alerts_after_expiry(tm
 
     # After 30-minute cooldown: re-alerts cleanly.
     later = mod.handle_pre_invocation(ev, cfg, now + timedelta(minutes=35))
-    assert "Cold resume risk" in later["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Cold cache likely" in later["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
 def test_pre_invocation_stays_silent_on_short_idle_and_flags_mid_chat_model_switch(tmp_path: Path) -> None:
@@ -343,9 +344,10 @@ def test_post_invocation_flags_shadow_route_and_thinking_collapse_and_skips_beni
         now,
     )
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "Shadow or unexpected model route" in msg
-    assert "High uncached prefill" in msg
-    assert "Thinking collapse" in msg
+    assert "Unexpected model route" in msg
+    assert "Cache miss" in msg
+    assert "Low thinking output" in msg
+    assert "Surface a 1-line warning" not in msg
     assert "Tier 2" not in msg
     assert mod.print_report(cfg, days=7) == 0
 
@@ -429,7 +431,7 @@ def test_mid_chat_switch_off_neon_caught_at_any_context_and_deduplicated(tmp_pat
         now + timedelta(seconds=30),
     )
     msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "Session switched off Neon" in msg
+    assert "Model switched off Neon" in msg
     assert "gemini-4-neon-xhigh to gemini-helium-high" in msg
 
     # PostInvocation on the resulting Helium step logs the alert in telemetry and deduplicates the warning.
@@ -504,7 +506,7 @@ def test_mid_chat_switch_off_neon_caught_at_any_context_and_deduplicated(tmp_pat
         cfg,
         now + timedelta(seconds=20),
     )
-    assert "Session switched off Neon" in post2["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Model switched off Neon" in post2["injectSteps"][0]["systemMessage"]["systemMessage"]
 
 
 def test_omitted_thinking_ratio_catches_zero_thinking_without_false_alarming_normal_summaries(tmp_path: Path) -> None:
@@ -557,7 +559,8 @@ def test_omitted_thinking_ratio_catches_zero_thinking_without_false_alarming_nor
         now + timedelta(seconds=20),
     )
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert "Possible 0-thinking collapse" in msg
+    assert "Possible 0-thinking reply" in msg
+    assert "Surface a 1-line warning" not in msg
     assert "second model" in msg
 
 

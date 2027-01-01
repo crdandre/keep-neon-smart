@@ -305,8 +305,8 @@ def handle_pre_invocation(
         alert_items.append(
             (
                 f"large_paste:{len(last_user_input) // 20000}",
-                f"[Keep Neon Smart] Oversized inline prompt ({len(last_user_input):,} chars >= {paste_limit:,}). "
-                "Save large dumps to a file and read via subagent to avoid context bloat.",
+                f"[Keep Neon Smart] Large paste ({len(last_user_input):,} chars, limit {paste_limit:,}). "
+                "Save large dumps to a file instead of pasting directly into chat.",
                 bool(cfg.get("block_on_large_paste")),
             )
         )
@@ -322,8 +322,8 @@ def handle_pre_invocation(
             alert_items.append(
                 (
                     f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
-                    f"[Keep Neon Smart] Session switched off Neon ({prev_model} to {model_name.strip()}). "
-                    "Confirm this model change was intentional before continuing.",
+                    f"[Keep Neon Smart] Model switched off Neon ({prev_model} to {model_name.strip()}). "
+                    "Confirm this downgrade was intentional before continuing.",
                     False,
                 )
             )
@@ -339,7 +339,7 @@ def handle_pre_invocation(
                         (
                             f"model_switch_cold:{prev_model.lower()}->{model_name.strip().lower()}:{bucket}",
                             f"[Keep Neon Smart] Mid-chat model switch ({prev_model} to {model_name.strip()}) "
-                            f"invalidates the prompt cache (~{total_ctx:,} tokens >= {cold_limit:,}). "
+                            f"breaks the prompt cache (~{total_ctx:,} tokens). "
                             "Run /compact before heavy reasoning.",
                             bool(cfg.get("block_on_cold_resume")),
                         )
@@ -351,8 +351,8 @@ def handle_pre_invocation(
                         alert_items.append(
                             (
                                 f"cold_resume_risk:{bucket}",
-                                f"[Keep Neon Smart] Cold resume risk (~{total_ctx:,} tokens after {idle_min:.0f}m idle, "
-                                f"threshold {cold_limit:,}). Run /compact before heavy reasoning.",
+                                f"[Keep Neon Smart] Cold cache likely (~{total_ctx:,} tokens after {idle_min:.0f}m idle). "
+                                "Run /compact before heavy reasoning.",
                                 bool(cfg.get("block_on_cold_resume")),
                             )
                         )
@@ -366,8 +366,8 @@ def handle_pre_invocation(
         alert_items.append(
             (
                 f"non_neon_model:{model_name.strip().lower()}",
-                f"[Keep Neon Smart] Running on non-Neon model ({model_name.strip()}) while "
-                "warn_on_non_neon_model is enabled. Check your model selector or CreateConversation model ID.",
+                f"[Keep Neon Smart] Running on non-Neon model ({model_name.strip()}). "
+                "Check your model picker or explicit model ID.",
                 False,
             )
         )
@@ -439,8 +439,8 @@ def handle_post_invocation(
         alert_items.append(
             (
                 f"shadow_route:{actual_model}",
-                f"[Keep Neon Smart] Shadow or unexpected model route detected (actual={actual_model}, "
-                f"requested={requested_model or 'unknown'}). Surface a 1-line warning and verify non-trivial work with a second model.",
+                f"[Keep Neon Smart] Unexpected model route (asked for {requested_model or 'unknown'}, "
+                f"ran on {actual_model}). Double-check non-trivial output with a second model.",
             )
         )
 
@@ -450,8 +450,8 @@ def handle_post_invocation(
         alert_items.append(
             (
                 f"cold_prefill_cliff:{bucket}",
-                f"[Keep Neon Smart] High uncached prefill ({in_tok:,} uncached tokens >= {cold_limit:,}). "
-                "Surface a 1-line warning recommending /compact before the next heavy turn.",
+                f"[Keep Neon Smart] Cache miss ({in_tok:,} tokens re-sent uncached, limit {cold_limit:,}). "
+                "Run /compact before your next heavy turn.",
             )
         )
 
@@ -460,8 +460,8 @@ def handle_post_invocation(
         alert_items.append(
             (
                 f"context_bloat:{ctx_bucket}",
-                f"[Keep Neon Smart] Large conversation context (~{total_ctx:,} total tokens >= {max_ctx_limit:,}). "
-                "Surface a 1-line warning recommending /compact soon to avoid cache resets and oversized cold prefills.",
+                f"[Keep Neon Smart] Large conversation context (~{total_ctx:,} total tokens, limit {max_ctx_limit:,}). "
+                "Run /compact soon to avoid cache resets.",
             )
         )
 
@@ -477,8 +477,8 @@ def handle_post_invocation(
         alert_items.append(
             (
                 f"thinking_collapse:{step_index // 10}",
-                f"[Keep Neon Smart] Thinking collapse detected ({thinking_chars} thinking chars on {out_tok} output tokens). "
-                "Surface a 1-line warning and verify this turn with a second model before relying on it.",
+                f"[Keep Neon Smart] Low thinking output ({thinking_chars} thinking chars on {out_tok} output tokens). "
+                "Double-check this response with a second model.",
             )
         )
     elif is_neon_model(actual_model, cfg) and is_omitted_thinking_collapse(
@@ -487,8 +487,8 @@ def handle_post_invocation(
         alert_items.append(
             (
                 f"thinking_collapse:{step_index // 10}",
-                f"[Keep Neon Smart] Possible 0-thinking collapse (thinking omitted, output_tokens={out_tok} "
-                f"vs ~{content_chars // 4} content tokens). Surface a 1-line warning and verify this turn with a second model before relying on it.",
+                f"[Keep Neon Smart] Possible 0-thinking reply (no thinking detected on a {out_tok}-token answer). "
+                "Double-check this response with a second model.",
             )
         )
 
@@ -507,8 +507,8 @@ def handle_post_invocation(
             alert_items.append(
                 (
                     f"model_switched_off_neon:{prev_logged_model.lower()}->{actual_model.strip().lower()}",
-                    f"[Keep Neon Smart] Session switched off Neon ({prev_logged_model} to {actual_model.strip()}). "
-                    "Surface a 1-line warning to confirm this model change was intentional.",
+                    f"[Keep Neon Smart] Model switched off Neon ({prev_logged_model} to {actual_model.strip()}). "
+                    "Confirm this downgrade was intentional before continuing.",
                 )
             )
 
@@ -522,8 +522,8 @@ def handle_post_invocation(
             alert_items.append(
                 (
                     f"non_neon_model:{actual_model.strip().lower()}",
-                    f"[Keep Neon Smart] Turn ran on non-Neon model ({actual_model.strip()}) while "
-                    "warn_on_non_neon_model is enabled. Check your model selector or CreateConversation model ID.",
+                    f"[Keep Neon Smart] Running on non-Neon model ({actual_model.strip()}). "
+                    "Check your model picker or explicit model ID.",
                 )
             )
 
