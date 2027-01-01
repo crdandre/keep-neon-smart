@@ -17,7 +17,7 @@ These silent quality drops usually happen in four everyday situations:
 - **Warm context bloat and large pastes:** Growing a chat past 250,000 total tokens risks abrupt cache resets, and pasting 40,000 or more characters into chat bloats context in one turn.
 - **Backend routing and thinking regressions:** A Neon request can occasionally resolve to a `-s` variant, downgrade to another model, or produce a long non-tool answer with almost no internal thinking.
 
-`keep-neon-smart` warns you as soon as one of these happens so you can run `/compact`, move large pastes into files, confirm model changes, or double-check a suspicious reply.
+`keep-neon-smart` warns you as soon as one of these happens so you can run `/compact`, move large pastes into files, confirm model changes, or double-check a suspicious reply. See [docs/INCIDENTS.md](docs/INCIDENTS.md) for verified community reports of these Antigravity and Neon failure modes and exact coverage boundaries.
 
 ## Quick start
 
