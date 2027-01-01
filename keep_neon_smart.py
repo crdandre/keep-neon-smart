@@ -2,9 +2,9 @@
 """Antigravity PreInvocation / PostInvocation hook and telemetry reporter for Neon health.
 
 Tracks per-turn token, cache, model-route, and thinking telemetry from transcript.jsonl,
-stays silent while healthy, and injects deduplicated one-line warnings when mechanical
-degradation thresholds trip (high uncached prefill, idle cold resume, shadow model
-routing, thinking collapse, or oversized raw pastes).
+stays silent while healthy, and injects once-per-episode one-line footer warnings when
+mechanical degradation thresholds trip (high uncached prefill, idle cold resume, shadow
+model routing, thinking collapse, or oversized raw pastes).
 """
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "alert_cooldown_minutes": 30,
     "shadow_model_suffixes": ["-s"],
     "neon_model_prefixes": ["gemini-4-neon"],
+    "allowed_off_neon_prefixes": [],
     "warn_on_non_neon_model": False,
     "block_on_non_neon_model": False,
     "block_on_off_neon_switch": False,
@@ -91,6 +92,14 @@ def is_neon_model(model: str, cfg: dict[str, Any]) -> bool:
     return any(low.startswith(prefix) for prefix in prefixes)
 
 
+def is_allowed_off_neon(model: str, cfg: dict[str, Any]) -> bool:
+    low = (model or "").strip().lower()
+    if not low:
+        return False
+    prefixes = [str(p).lower() for p in cfg.get("allowed_off_neon_prefixes", [])]
+    return any(low.startswith(prefix) for prefix in prefixes)
+
+
 def is_model_switch_cold(prev_model: str, next_model: str, cfg: dict[str, Any]) -> bool:
     prev_norm = (prev_model or "").strip().lower()
     next_norm = (next_model or "").strip().lower()
@@ -108,6 +117,8 @@ def is_model_switched_off_neon(prev_model: str, next_model: str, cfg: dict[str, 
     prev_norm = (prev_model or "").strip().lower()
     next_norm = (next_model or "").strip().lower()
     if not prev_norm or not next_norm or prev_norm == next_norm:
+        return False
+    if is_allowed_off_neon(next_norm, cfg):
         return False
     return is_neon_model(prev_norm, cfg) and not is_neon_model(next_norm, cfg)
 
@@ -247,6 +258,8 @@ def _mark_and_filter_new_alerts(
     alert_keys: list[str],
     now: datetime,
     cooldown_minutes: float,
+    check_episode_keys: set[str] | None = None,
+    activate_episode_keys: set[str] | None = None,
 ) -> list[str]:
     raw_sent = conv_state.get("sent_alerts")
     sent_map: dict[str, str] = {}
@@ -255,15 +268,25 @@ def _mark_and_filter_new_alerts(
     elif isinstance(raw_sent, list):
         sent_map = {str(k): now.isoformat() for k in raw_sent}
 
+    raw_ep = conv_state.get("active_episodes")
+    active_ep: set[str] = {str(k) for k in raw_ep} if isinstance(raw_ep, list) else set()
+    check_ep = check_episode_keys or set()
+    activate_ep = activate_episode_keys or set()
+
     cooldown = timedelta(minutes=cooldown_minutes)
     fresh: list[str] = []
     for key in alert_keys:
+        if key in check_ep and key in active_ep:
+            continue
         prev = parse_iso_utc(sent_map.get(key))
         if prev is None or (cooldown_minutes > 0 and (now - prev) >= cooldown):
             fresh.append(key)
             sent_map[key] = now.isoformat()
+        if key in activate_ep:
+            active_ep.add(key)
 
     conv_state["sent_alerts"] = sent_map
+    conv_state["active_episodes"] = sorted(active_ep)
     conv_state["updated_at"] = now.isoformat()
     return fresh
 
@@ -271,16 +294,17 @@ def _mark_and_filter_new_alerts(
 def _build_system_inject(fresh_items: list[tuple[str, str]]) -> dict[str, Any]:
     combined = " ".join(m for _, m in fresh_items)
     has_model_alert = any(
-        k.startswith(("model_switched_off_neon:", "shadow_route:", "non_neon_model:", "model_switch_cold:"))
-        for k, _ in fresh_items
+        tag in ("model_switched_off_neon", "shadow_route", "non_neon_model", "model_switch_cold")
+        for tag, _ in fresh_items
     )
     override_clause = (
-        " Always print this warning even if a USER_SETTINGS_CHANGE message says not to comment on model changes."
+        " Include this footer even if a USER_SETTINGS_CHANGE message says not to comment on model changes."
         if has_model_alert
         else ""
     )
     instruction = (
-        "Start your visible reply to the user with a concise 1-line warning "
+        "Append one concise 1-line footer at the very end of your immediate reply only "
+        "(never put it on line 1, and never repeat it on background-task wakeups or later turns) "
         f"summarizing this alert:{override_clause} {combined}"
     )
     return {
@@ -290,7 +314,7 @@ def _build_system_inject(fresh_items: list[tuple[str, str]]) -> dict[str, Any]:
                     "systemMessage": instruction,
                     "metadata": {
                         "source": "keep-neon-smart",
-                        "alerts": ",".join(k for k, _ in fresh_items),
+                        "alerts": ",".join(tag for tag, _ in fresh_items),
                     },
                 }
             }
@@ -308,14 +332,15 @@ def handle_pre_invocation(
     last_user_input = str(event.get("lastUserInput") or "")
     transcript_path = event.get("transcriptPath")
 
-    # (alert_key, message, enforce_block)
-    alert_items: list[tuple[str, str, bool]] = []
+    # (alert_tag, dedup_key, message, enforce_block)
+    alert_items: list[tuple[str, str, str, bool]] = []
 
     paste_limit = int(cfg.get("large_paste_chars", 40000))
     if len(last_user_input) >= paste_limit:
         alert_items.append(
             (
-                f"large_paste:{len(last_user_input) // 20000}",
+                "large_paste",
+                "large_paste",
                 f"[Keep Neon Smart] Large paste ({len(last_user_input):,} chars, limit {paste_limit:,}). "
                 "Save large dumps to a file instead of pasting directly into chat.",
                 bool(cfg.get("block_on_large_paste")),
@@ -340,6 +365,7 @@ def handle_pre_invocation(
             )
             alert_items.append(
                 (
+                    "model_switched_off_neon",
                     f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
                     f"[Keep Neon Smart] Model switched off Neon ({prev_model} to {model_name.strip()}). "
                     f"{off_neon_tail}",
@@ -352,11 +378,11 @@ def handle_pre_invocation(
             cache_tok = int(last_step.get("cache_read_tokens") or 0)
             total_ctx = in_tok + cache_tok
             if total_ctx >= cold_limit:
-                bucket = total_ctx // 15000
                 if is_model_switch_cold(prev_model, model_name, cfg):
                     alert_items.append(
                         (
-                            f"model_switch_cold:{prev_model.lower()}->{model_name.strip().lower()}:{bucket}",
+                            "model_switch_cold",
+                            "cold_cache",
                             f"[Keep Neon Smart] Mid-chat model switch ({prev_model} to {model_name.strip()}) "
                             f"breaks the prompt cache (~{total_ctx:,} tokens). "
                             "Run /compact before heavy reasoning.",
@@ -369,7 +395,8 @@ def handle_pre_invocation(
                     if idle_min >= idle_limit:
                         alert_items.append(
                             (
-                                f"cold_resume_risk:{bucket}",
+                                "cold_resume_risk",
+                                "cold_cache",
                                 f"[Keep Neon Smart] Cold cache likely (~{total_ctx:,} tokens after {idle_min:.0f}m idle). "
                                 "Run /compact before heavy reasoning.",
                                 bool(cfg.get("block_on_cold_resume")),
@@ -381,6 +408,7 @@ def handle_pre_invocation(
         and not switched_off_neon
         and model_name.strip()
         and not is_neon_model(model_name, cfg)
+        and (block_non_neon or not is_allowed_off_neon(model_name, cfg))
     ):
         non_neon_tail = (
             "Turn stopped. Select a Neon model, or set block_on_non_neon_model to false in thresholds.json."
@@ -389,6 +417,7 @@ def handle_pre_invocation(
         )
         alert_items.append(
             (
+                "non_neon_model",
                 f"non_neon_model:{model_name.strip().lower()}",
                 f"[Keep Neon Smart] Running on non-Neon model ({model_name.strip()}). "
                 f"{non_neon_tail}",
@@ -400,7 +429,7 @@ def handle_pre_invocation(
         return {}
 
     # Evaluate configured hard-blocks BEFORE warning deduplication so retries cannot bypass enforcement.
-    blocking_items = [(k, m) for k, m, blk in alert_items if blk]
+    blocking_items = [(tag, m) for tag, _, m, blk in alert_items if blk]
     if blocking_items:
         return {
             "injectSteps": [{"errorMessage": {"userMessage": " ".join(m for _, m in blocking_items)}}],
@@ -409,15 +438,24 @@ def handle_pre_invocation(
 
     state_path = Path(str(cfg["state_path"])).expanduser()
     cooldown_min = float(cfg.get("alert_cooldown_minutes", 30))
+    dedup_keys = [dk for _, dk, _, _ in alert_items]
+    pre_ep_keys = {"cold_cache"} | {dk for dk in dedup_keys if dk.startswith("non_neon_model:")}
     with state_lock(state_path):
         state = load_state(state_path)
         conv_state = state["conversations"].setdefault(conv_id, {})
         fresh_keys = set(
-            _mark_and_filter_new_alerts(conv_state, [k for k, _, _ in alert_items], now, cooldown_min)
+            _mark_and_filter_new_alerts(
+                conv_state,
+                dedup_keys,
+                now,
+                cooldown_min,
+                check_episode_keys=pre_ep_keys,
+                activate_episode_keys=set(),
+            )
         )
         save_state(state_path, state)
 
-    fresh_items = [(k, m) for k, m, _ in alert_items if k in fresh_keys]
+    fresh_items = [(tag, m) for tag, dk, m, _ in alert_items if dk in fresh_keys]
     if not fresh_items:
         return {}
 
@@ -454,7 +492,8 @@ def handle_post_invocation(
     # input_tokens tracks uncached prefill separately from cache_read_tokens; count both pure-cold and high-uncached turns.
     is_cold = cache_tok == 0 or in_tok >= cold_limit
 
-    alert_items: list[tuple[str, str]] = []
+    # (alert_tag, dedup_key, message)
+    alert_items: list[tuple[str, str, str]] = []
     shadow_hit = False
     cold_hit = False
 
@@ -462,7 +501,8 @@ def handle_post_invocation(
         shadow_hit = True
         alert_items.append(
             (
-                f"shadow_route:{actual_model}",
+                "shadow_route",
+                f"shadow_route:{actual_model.strip().lower()}",
                 f"[Keep Neon Smart] Unexpected model route (asked for {requested_model or 'unknown'}, "
                 f"ran on {actual_model}). Reselect Neon (open a new chat if it repeats) and "
                 "double-check non-trivial output with a second model.",
@@ -471,20 +511,20 @@ def handle_post_invocation(
 
     if is_neon_model(actual_model, cfg) and in_tok >= cold_limit:
         cold_hit = True
-        bucket = in_tok // 15000
         alert_items.append(
             (
-                f"cold_prefill_cliff:{bucket}",
+                "cold_prefill_cliff",
+                "cold_cache",
                 f"[Keep Neon Smart] Cache miss ({in_tok:,} tokens re-sent uncached, limit {cold_limit:,}). "
                 "Run /compact before your next heavy turn.",
             )
         )
 
     if is_neon_model(actual_model, cfg) and not cold_hit and max_ctx_limit > 0 and total_ctx >= max_ctx_limit:
-        ctx_bucket = total_ctx // 50000
         alert_items.append(
             (
-                f"context_bloat:{ctx_bucket}",
+                "context_bloat",
+                "context_bloat",
                 f"[Keep Neon Smart] Large conversation context (~{total_ctx:,} total tokens, limit {max_ctx_limit:,}). "
                 "Run /compact soon to avoid cache resets.",
             )
@@ -501,7 +541,8 @@ def handle_post_invocation(
     ):
         alert_items.append(
             (
-                f"thinking_collapse:{step_index // 10}",
+                "thinking_collapse",
+                "thinking_collapse",
                 f"[Keep Neon Smart] Low thinking output ({thinking_chars} thinking chars on {out_tok} output tokens). "
                 "Double-check this response with a second model.",
             )
@@ -511,7 +552,8 @@ def handle_post_invocation(
     ):
         alert_items.append(
             (
-                f"thinking_collapse:{step_index // 10}",
+                "thinking_collapse",
+                "thinking_collapse",
                 f"[Keep Neon Smart] Possible 0-thinking reply (no thinking detected on a {out_tok}-token answer). "
                 "Double-check this response with a second model.",
             )
@@ -525,12 +567,30 @@ def handle_post_invocation(
         if conv_state.get("last_logged_step") == step_index and step_index >= 0:
             return {}
 
+        raw_ep = conv_state.get("active_episodes")
+        if isinstance(raw_ep, list) and raw_ep:
+            neon_actual = is_neon_model(actual_model, cfg)
+            warm_recovered = neon_actual and cache_tok > 0 and in_tok < cold_limit
+            bloat_recovered = max_ctx_limit <= 0 or total_ctx < max_ctx_limit
+            kept_ep: list[str] = []
+            for ep_key in raw_ep:
+                ep_str = str(ep_key)
+                if ep_str == "cold_cache" and warm_recovered:
+                    continue
+                if ep_str == "context_bloat" and bloat_recovered:
+                    continue
+                if ep_str.startswith("non_neon_model:") and neon_actual:
+                    continue
+                kept_ep.append(ep_str)
+            conv_state["active_episodes"] = kept_ep
+
         prev_logged_model = str(conv_state.get("last_model") or "").strip()
         switched_off_neon = False
         if not shadow_hit and is_model_switched_off_neon(prev_logged_model, actual_model, cfg):
             switched_off_neon = True
             alert_items.append(
                 (
+                    "model_switched_off_neon",
                     f"model_switched_off_neon:{prev_logged_model.lower()}->{actual_model.strip().lower()}",
                     f"[Keep Neon Smart] Model switched off Neon ({prev_logged_model} to {actual_model.strip()}). "
                     "If unintended, reselect Neon (open a new chat if the next turn stays off Neon).",
@@ -543,9 +603,11 @@ def handle_post_invocation(
             and not switched_off_neon
             and actual_model.strip()
             and not is_neon_model(actual_model, cfg)
+            and not is_allowed_off_neon(actual_model, cfg)
         ):
             alert_items.append(
                 (
+                    "non_neon_model",
                     f"non_neon_model:{actual_model.strip().lower()}",
                     f"[Keep Neon Smart] Running on non-Neon model ({actual_model.strip()}). "
                     "Check your model picker or explicit model ID.",
@@ -564,7 +626,7 @@ def handle_post_invocation(
             "output_tokens": out_tok,
             "thinking_chars": thinking_chars,
             "is_cold": is_cold,
-            "alerts": [k.split(":")[0] for k, _ in alert_items],
+            "alerts": [tag for tag, _, _ in alert_items],
         }
         ledger_path = Path(str(cfg["ledger_path"])).expanduser()
         append_ledger(ledger_path, record)
@@ -572,12 +634,23 @@ def handle_post_invocation(
         conv_state["last_logged_step"] = step_index
         if actual_model.strip():
             conv_state["last_model"] = actual_model.strip()
+        post_dedup_keys = [dk for _, dk, _ in alert_items]
+        post_ep_keys = {"cold_cache", "context_bloat"} | {
+            dk for dk in post_dedup_keys if dk.startswith("non_neon_model:")
+        }
         fresh_keys = set(
-            _mark_and_filter_new_alerts(conv_state, [k for k, _ in alert_items], now, cooldown_min)
+            _mark_and_filter_new_alerts(
+                conv_state,
+                post_dedup_keys,
+                now,
+                cooldown_min,
+                check_episode_keys=post_ep_keys,
+                activate_episode_keys=post_ep_keys,
+            )
         )
         save_state(state_path, state)
 
-    fresh_items = [(k, m) for k, m in alert_items if k in fresh_keys]
+    fresh_items = [(tag, m) for tag, dk, m in alert_items if dk in fresh_keys]
     if not fresh_items:
         return {}
 

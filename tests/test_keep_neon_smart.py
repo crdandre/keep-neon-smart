@@ -34,6 +34,7 @@ def _base_cfg(tmp_path: Path) -> dict:
         "alert_cooldown_minutes": 30,
         "shadow_model_suffixes": ["-s"],
         "neon_model_prefixes": ["gemini-4-neon"],
+        "allowed_off_neon_prefixes": [],
         "warn_on_non_neon_model": False,
         "block_on_non_neon_model": False,
         "block_on_off_neon_switch": False,
@@ -219,13 +220,16 @@ def test_pre_invocation_warns_once_within_cooldown_and_re_alerts_after_expiry(tm
     step = first["injectSteps"][0]["systemMessage"]
     msg = step["systemMessage"]
     assert "[Keep Neon Smart]" in msg
+    assert "Append one concise 1-line footer" in msg
+    assert "never put it on line 1" in msg
+    assert "Start your visible reply" not in msg
     assert "Large paste" in msg
     assert "Cold cache likely" in msg
     assert "second model" not in msg
     assert step["metadata"]["source"] == "keep-neon-smart"
     # Antigravity protobuf schema requires map<string, string> for metadata (no list values).
     assert all(isinstance(k, str) and isinstance(v, str) for k, v in step["metadata"].items())
-    assert "cold_resume_risk:" in step["metadata"]["alerts"]
+    assert "cold_resume_risk" in step["metadata"]["alerts"]
 
     # Within cooldown: deduplicated.
     assert mod.handle_pre_invocation(ev, cfg, now + timedelta(minutes=5)) == {}
@@ -815,3 +819,243 @@ def test_report_per_model_thinking_handles_mixed_explicit_zero_and_all_omitted_r
     )
     assert "gemini-helium-high: n=1, visible=0, omitted=1, p50/p95=n/a" in out
     assert "gemini-4-neon-xhigh: n=1, visible=1, omitted=0, p50/p95=0 / 0 chars" in out
+
+
+def test_once_per_episode_dedup_prevents_pre_post_double_fire_bucket_spam_and_allows_carbon(
+    tmp_path: Path,
+) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    cfg["allowed_off_neon_prefixes"] = ["gemini-4-carbon"]
+    cfg["warn_on_non_neon_model"] = True
+    cfg["block_on_off_neon_switch"] = True
+    now = datetime(2027, 1, 1, 2, 0, tzinfo=timezone.utc)
+    tx = tmp_path / "transcript.jsonl"
+
+    # 1. Idle cold turn: PreInvocation fires once, PostInvocation on the resulting cold turn stays silent.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now - timedelta(minutes=45)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 3000,
+                "cache_read_tokens": 80000,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    pre_cold = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-ep",
+            "modelName": "gemini-4-neon-xhigh",
+            "lastUserInput": "Resume work",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    )
+    assert "Cold cache likely" in pre_cold["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(seconds=10)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 85000,
+                "cache_read_tokens": 0,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    # PostInvocation logs cold_prefill_cliff to telemetry but suppresses duplicate user warning.
+    assert (
+        mod.handle_post_invocation(
+            {
+                "hookEventName": "PostInvocation",
+                "conversationId": "c-ep",
+                "modelName": "gemini-4-neon-xhigh",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now + timedelta(seconds=10),
+        )
+        == {}
+    )
+
+    # Even 40m later (>30m cooldown) with +45k token growth, an unrecovered cold episode does not re-nag.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(minutes=40)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 130000,
+                "cache_read_tokens": 0,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    assert (
+        mod.handle_post_invocation(
+            {
+                "hookEventName": "PostInvocation",
+                "conversationId": "c-ep",
+                "modelName": "gemini-4-neon-xhigh",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now + timedelta(minutes=40),
+        )
+        == {}
+    )
+
+    # 2. Warm turn >= 250k clears cold_cache episode and fires context_bloat once; +60k growth 45m later stays silent.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 7,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(minutes=45)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 3000,
+                "cache_read_tokens": 260000,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    bloat1 = mod.handle_post_invocation(
+        {
+            "hookEventName": "PostInvocation",
+            "conversationId": "c-ep",
+            "modelName": "gemini-4-neon-xhigh",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(minutes=45),
+    )
+    assert "Large conversation context" in bloat1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 9,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(minutes=90)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 4000,
+                "cache_read_tokens": 320000,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    assert (
+        mod.handle_post_invocation(
+            {
+                "hookEventName": "PostInvocation",
+                "conversationId": "c-ep",
+                "modelName": "gemini-4-neon-xhigh",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now + timedelta(minutes=90),
+        )
+        == {}
+    )
+
+    # After /compact drops total context below 250k, crossing 250k again >30m later warns once.
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 11,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(minutes=95)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 2000,
+                "cache_read_tokens": 30000,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    assert (
+        mod.handle_post_invocation(
+            {
+                "hookEventName": "PostInvocation",
+                "conversationId": "c-ep",
+                "modelName": "gemini-4-neon-xhigh",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now + timedelta(minutes=95),
+        )
+        == {}
+    )
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 13,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(minutes=130)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 3000,
+                "cache_read_tokens": 255000,
+                "output_tokens": 400,
+                "thinking": "Reasoning." * 6,
+            }
+        ],
+    )
+    bloat2 = mod.handle_post_invocation(
+        {
+            "hookEventName": "PostInvocation",
+            "conversationId": "c-ep",
+            "modelName": "gemini-4-neon-xhigh",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(minutes=130),
+    )
+    assert "Large conversation context" in bloat2["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # 3. Intentional switch to allowed Carbon stays completely silent (and unblocked), while Helium still blocks.
+    carbon_pre = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-ep",
+            "modelName": "gemini-4-carbon-high",
+            "lastUserInput": "Quick Carbon turn",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(minutes=131),
+    )
+    assert carbon_pre == {}
+    helium_pre = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-ep",
+            "modelName": "gemini-helium-high",
+            "lastUserInput": "Unintended Helium downgrade",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(minutes=131),
+    )
+    assert helium_pre["terminationBehavior"] == "terminate"
