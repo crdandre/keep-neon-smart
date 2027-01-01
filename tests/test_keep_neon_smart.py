@@ -1274,3 +1274,24 @@ def test_block_on_cold_resume_allows_compact_command_and_recognizes_checkpoint_r
         now,
     )
     assert off_neon_after_cp["terminationBehavior"] == "terminate"
+
+
+def test_offline_benchmark_verification_passes_recorded_patches() -> None:
+    bench_script = REPO_ROOT / "benchmarks" / "run_benchmark.py"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(bench_script),
+            "--verify-recorded",
+            "--tasks",
+            "t01_atomic_json,t03_sliding_rate_limiter",
+            "--workers",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "A_protected_neon_xhigh        : visible=2/2 | audit=2/2" in proc.stdout
+    assert "B_downgraded_helium_high      : visible=2/2 | audit=0/2" in proc.stdout
