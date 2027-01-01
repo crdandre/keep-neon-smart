@@ -110,13 +110,13 @@ if hooks_path.is_file():
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
     except Exception as exc:
         print(
-            f"skip     {hooks_path} (malformed JSON: {exc}; file left untouched)",
+            f"skip     {hooks_path} (malformed JSON: {exc}, file left untouched)",
             file=sys.stderr,
         )
         raise SystemExit(0)
     if not isinstance(data, dict):
         print(
-            f"skip     {hooks_path} (top-level JSON is {type(data).__name__}, expected object; file left untouched)",
+            f"skip     {hooks_path} (top-level JSON is {type(data).__name__}, expected object, file left untouched)",
             file=sys.stderr,
         )
         raise SystemExit(0)

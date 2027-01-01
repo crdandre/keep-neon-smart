@@ -53,12 +53,12 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
                 cfg.update(loaded)
             else:
                 print(
-                    f"[keep-neon-smart] Warning: config at {path} is not a JSON object; using defaults.",
+                    f"[keep-neon-smart] Warning: config at {path} is not a JSON object. Using defaults.",
                     file=sys.stderr,
                 )
         except Exception as exc:
             print(
-                f"[keep-neon-smart] Warning: failed to parse config {path}: {exc}; using defaults.",
+                f"[keep-neon-smart] Warning: failed to parse config {path}: {exc}. Using defaults.",
                 file=sys.stderr,
             )
     if os.environ.get("KEEP_NEON_SMART_LEDGER"):
@@ -331,12 +331,19 @@ def handle_pre_invocation(
         prev_model = str(last_step.get("model") or "").strip()
         if is_model_switched_off_neon(prev_model, model_name, cfg):
             switched_off_neon = True
+            enforce_off_neon_block = bool(cfg.get("block_on_off_neon_switch")) or block_non_neon
+            off_neon_tail = (
+                "Turn stopped. Reselect Neon (open a new chat if it stays off Neon), "
+                "or disable off-Neon blocking in thresholds.json."
+                if enforce_off_neon_block
+                else "If unintended, reselect Neon (open a new chat if the next turn stays off Neon)."
+            )
             alert_items.append(
                 (
                     f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
                     f"[Keep Neon Smart] Model switched off Neon ({prev_model} to {model_name.strip()}). "
-                    "Confirm this downgrade was intentional before continuing.",
-                    bool(cfg.get("block_on_off_neon_switch")) or block_non_neon,
+                    f"{off_neon_tail}",
+                    enforce_off_neon_block,
                 )
             )
         step_model = prev_model or model_name
@@ -375,11 +382,16 @@ def handle_pre_invocation(
         and model_name.strip()
         and not is_neon_model(model_name, cfg)
     ):
+        non_neon_tail = (
+            "Turn stopped. Select a Neon model, or set block_on_non_neon_model to false in thresholds.json."
+            if block_non_neon
+            else "Check your model picker or explicit model ID."
+        )
         alert_items.append(
             (
                 f"non_neon_model:{model_name.strip().lower()}",
                 f"[Keep Neon Smart] Running on non-Neon model ({model_name.strip()}). "
-                "Check your model picker or explicit model ID.",
+                f"{non_neon_tail}",
                 block_non_neon,
             )
         )
@@ -452,7 +464,8 @@ def handle_post_invocation(
             (
                 f"shadow_route:{actual_model}",
                 f"[Keep Neon Smart] Unexpected model route (asked for {requested_model or 'unknown'}, "
-                f"ran on {actual_model}). Double-check non-trivial output with a second model.",
+                f"ran on {actual_model}). Reselect Neon (open a new chat if it repeats) and "
+                "double-check non-trivial output with a second model.",
             )
         )
 
@@ -520,7 +533,7 @@ def handle_post_invocation(
                 (
                     f"model_switched_off_neon:{prev_logged_model.lower()}->{actual_model.strip().lower()}",
                     f"[Keep Neon Smart] Model switched off Neon ({prev_logged_model} to {actual_model.strip()}). "
-                    "Confirm this downgrade was intentional before continuing.",
+                    "If unintended, reselect Neon (open a new chat if the next turn stays off Neon).",
                 )
             )
 
@@ -579,6 +592,12 @@ def _percentile(values: list[int], pct: float) -> int:
     return ordered[idx]
 
 
+def _format_p50_p95(values: list[int], suffix: str = "") -> str:
+    if not values:
+        return "n/a"
+    return f"{_percentile(values, 50):,} / {_percentile(values, 95):,}{suffix}"
+
+
 def print_report(cfg: dict[str, Any], days: int) -> int:
     ledger_path = Path(str(cfg["ledger_path"])).expanduser()
     if not ledger_path.is_file():
@@ -613,19 +632,36 @@ def print_report(cfg: dict[str, Any], days: int) -> int:
     bloat_hits = [r for r in rows if "context_bloat" in (r.get("alerts") or [])]
     collapse_hits = [r for r in rows if "thinking_collapse" in (r.get("alerts") or [])]
     models: dict[str, int] = {}
+    model_think: dict[str, list[int]] = {}
     for r in rows:
         m = str(r.get("model") or "unknown")
         models[m] = models.get(m, 0) + 1
+        vals = model_think.setdefault(m, [])
+        if r.get("thinking_chars") is not None:
+            vals.append(int(r["thinking_chars"]))
 
     cold_inputs = [int(r.get("input_tokens") or 0) for r in cold_rows]
     think_chars = [int(r["thinking_chars"]) for r in rows if r.get("thinking_chars") is not None]
+    total_omitted = total - len(think_chars)
 
     print(f"Keep Neon Smart Telemetry Report ({ledger_path}, window={days}d)")
     print(f"  Turns logged:       {total}")
     print(f"  Models seen:        {', '.join(f'{k}={v}' for k, v in sorted(models.items()))}")
     print(f"  Cold/high-uncached: {len(cold_rows)} ({len(cold_over)} >= {cfg['cold_prefill_tokens']:,} uncached tokens)")
-    print(f"  Cold input p50/p95: {_percentile(cold_inputs, 50):,} / {_percentile(cold_inputs, 95):,}")
-    print(f"  Thinking p50/p95:   {_percentile(think_chars, 50):,} / {_percentile(think_chars, 95):,} chars")
+    print(f"  Cold input p50/p95: {_format_p50_p95(cold_inputs)}")
+    print(
+        f"  Thinking p50/p95:   {_format_p50_p95(think_chars, ' chars')} "
+        f"(visible={len(think_chars)}, omitted={total_omitted}, all steps)"
+    )
+    print("  Thinking by model (visible summary chars, all logged steps):")
+    for m in sorted(models):
+        m_total = models[m]
+        m_vals = model_think[m]
+        m_omitted = m_total - len(m_vals)
+        print(
+            f"    {m}: n={m_total}, visible={len(m_vals)}, omitted={m_omitted}, "
+            f"p50/p95={_format_p50_p95(m_vals, ' chars')}"
+        )
     print(f"  Shadow routes:      {len(shadow_hits)}")
     print(f"  Off-Neon switches:  {len(off_neon_hits)}")
     print(f"  Context bloat hits: {len(bloat_hits)}")

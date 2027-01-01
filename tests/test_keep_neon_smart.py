@@ -348,6 +348,7 @@ def test_post_invocation_flags_shadow_route_and_thinking_collapse_and_skips_beni
     )
     msg = res["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "Unexpected model route" in msg
+    assert "open a new chat if it repeats" in msg
     assert "Cache miss" in msg
     assert "Low thinking output" in msg
     assert "Surface a 1-line warning" not in msg
@@ -436,9 +437,11 @@ def test_mid_chat_switch_off_neon_caught_at_any_context_and_deduplicated(tmp_pat
     msg = pre["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "Model switched off Neon" in msg
     assert "gemini-4-neon-xhigh to gemini-helium-high" in msg
+    assert "open a new chat if the next turn stays off Neon" in msg
+    assert "Turn stopped" not in msg
     assert "USER_SETTINGS_CHANGE" in msg
 
-    # Optional hard-block prevents Helium execution and cannot be bypassed by retry.
+    # Optional hard-block prevents Helium execution, uses actionable block copy, and cannot be bypassed by retry.
     cfg_block = dict(cfg, block_on_off_neon_switch=True)
     blocked1 = mod.handle_pre_invocation(
         {
@@ -464,6 +467,9 @@ def test_mid_chat_switch_off_neon_caught_at_any_context_and_deduplicated(tmp_pat
     )
     assert blocked1["terminationBehavior"] == "terminate"
     assert blocked2["terminationBehavior"] == "terminate"
+    block_err = blocked1["injectSteps"][0]["errorMessage"]["userMessage"]
+    assert "Turn stopped" in block_err
+    assert "Confirm this downgrade" not in block_err
 
     # PostInvocation on the resulting Helium step logs the alert in telemetry and deduplicates the warning.
     _write_transcript(
@@ -714,3 +720,98 @@ def test_warm_context_bloat_ceiling_and_opt_in_non_neon_model_warning(tmp_path: 
         now + timedelta(seconds=10),
     )
     assert b_turn2_stay["terminationBehavior"] == "terminate"
+    assert "Turn stopped" in b_turn0["injectSteps"][0]["errorMessage"]["userMessage"]
+
+
+def test_report_per_model_thinking_handles_mixed_explicit_zero_and_all_omitted_rows(
+    tmp_path: Path, capsys
+) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    now = datetime(2026, 12, 31, 23, 50, tzinfo=timezone.utc)
+    ledger = Path(cfg["ledger_path"])
+    entries = [
+        # Model A: mixed visible thinking (200, 600) + 1 omitted row
+        {
+            "ts": now.isoformat(),
+            "conversation_id": "r1",
+            "step_index": 1,
+            "model": "gemini-4-neon-high",
+            "requested_model": "gemini-4-neon-high",
+            "input_tokens": 3000,
+            "cache_read_tokens": 50000,
+            "total_context": 53000,
+            "output_tokens": 500,
+            "thinking_chars": 200,
+            "is_cold": False,
+            "alerts": [],
+        },
+        {
+            "ts": now.isoformat(),
+            "conversation_id": "r1",
+            "step_index": 3,
+            "model": "gemini-4-neon-high",
+            "requested_model": "gemini-4-neon-high",
+            "input_tokens": 3200,
+            "cache_read_tokens": 53000,
+            "total_context": 56200,
+            "output_tokens": 500,
+            "thinking_chars": 600,
+            "is_cold": False,
+            "alerts": [],
+        },
+        {
+            "ts": now.isoformat(),
+            "conversation_id": "r1",
+            "step_index": 5,
+            "model": "gemini-4-neon-high",
+            "requested_model": "gemini-4-neon-high",
+            "input_tokens": 3500,
+            "cache_read_tokens": 56000,
+            "total_context": 59500,
+            "output_tokens": 500,
+            "thinking_chars": None,
+            "is_cold": False,
+            "alerts": [],
+        },
+        # Model B: 100% omitted thinking must display n/a, never 0 / 0 chars
+        {
+            "ts": now.isoformat(),
+            "conversation_id": "r2",
+            "step_index": 1,
+            "model": "gemini-helium-high",
+            "requested_model": "gemini-helium-high",
+            "input_tokens": 4000,
+            "cache_read_tokens": 20000,
+            "total_context": 24000,
+            "output_tokens": 300,
+            "thinking_chars": None,
+            "is_cold": False,
+            "alerts": [],
+        },
+        # Model C: explicit empty string (0 chars) must preserve 0 / 0 chars
+        {
+            "ts": now.isoformat(),
+            "conversation_id": "r3",
+            "step_index": 1,
+            "model": "gemini-4-neon-xhigh",
+            "requested_model": "gemini-4-neon-xhigh",
+            "input_tokens": 4000,
+            "cache_read_tokens": 20000,
+            "total_context": 24000,
+            "output_tokens": 500,
+            "thinking_chars": 0,
+            "is_cold": False,
+            "alerts": ["thinking_collapse"],
+        },
+    ]
+    ledger.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+    assert mod.print_report(cfg, days=7) == 0
+    out = capsys.readouterr().out
+    assert "Cold input p50/p95: n/a" in out
+    assert "Thinking p50/p95:   200 / 600 chars (visible=3, omitted=2, all steps)" in out
+    assert "gemini-4-neon-high: n=3, visible=2, omitted=1, p50/p95=600 / 600 chars" in out or (
+        "gemini-4-neon-high: n=3, visible=2, omitted=1, p50/p95=" in out
+    )
+    assert "gemini-helium-high: n=1, visible=0, omitted=1, p50/p95=n/a" in out
+    assert "gemini-4-neon-xhigh: n=1, visible=1, omitted=0, p50/p95=0 / 0 chars" in out

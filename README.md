@@ -37,11 +37,11 @@ cd keep-neon-smart
 | :--- | :--- | :--- |
 | **Cold cache likely** | `>= 45,000` tokens after `>= 35` min idle | Run `/compact` before heavy reasoning (can optionally stop the turn). |
 | **Mid-chat model switch** | Model or tier change into Neon at `>= 45,000` tokens | Run `/compact` before heavy reasoning (can optionally stop the turn). |
-| **Model switched off Neon** | Prior turn on Neon, next turn on a non-Neon model (any size) | Confirm the downgrade was intentional before continuing (can optionally stop the turn). |
+| **Model switched off Neon** | Prior turn on Neon, next turn on a non-Neon model (any size) | Reselect Neon if unintended, or open a new chat if it stays off Neon (can optionally stop the turn). |
 | **Large paste** | `>= 40,000` pasted characters | Save large dumps to a file instead of pasting directly into chat (can optionally stop the turn). |
 | **Cache miss** | `>= 45,000` tokens re-sent uncached | Run `/compact` before your next heavy turn. |
 | **Large conversation context** | `>= 250,000` total tokens (warm or cold) | Run `/compact` soon to avoid cache resets. |
-| **Unexpected model route** | Suffix `-s` or unexpected model swap on a Neon request | Double-check non-trivial output with a second model. |
+| **Unexpected model route** | Suffix `-s` or unexpected model swap on a Neon request | Reselect Neon (open a new chat if it repeats) and double-check output with a second model. |
 | **Low or 0-thinking reply** | `< 40` thinking chars on `>= 400` non-tool output tokens, or omitted thinking with `<= 1.05` output-to-content token ratio on `>= 1,600` chars | Double-check the response with a second model. |
 | **Non-Neon model (opt-in)** | `warn_on_non_neon_model: true` or `block_on_non_neon_model: true` on any non-Neon turn | Check your model picker or explicit model ID (can optionally stop the turn). |
 
@@ -61,16 +61,23 @@ Pass `--days 0` to include all recorded turns. Sample 30-day output:
 
 ```text
 Keep Neon Smart Telemetry Report (~/.local/state/keep-neon-smart/telemetry.jsonl, window=30d)
-  Turns logged:       2035
-  Models seen:        gemini-4-neon-high=1281, gemini-4-neon-xhigh=750, gemini-helium-xhigh=4
-  Cold/high-uncached: 123 (95 >= 45,000 uncached tokens)
-  Cold input p50/p95: 151,241 / 433,465
-  Thinking p50/p95:   321 / 2,342 chars
+  Turns logged:       2716
+  Models seen:        gemini-4-carbon-high=83, gemini-4-neon-high=1565, gemini-4-neon-xhigh=1058, gemini-helium-xhigh=10
+  Cold/high-uncached: 190 (144 >= 45,000 uncached tokens)
+  Cold input p50/p95: 166,753 / 457,190
+  Thinking p50/p95:   328 / 2,494 chars (visible=1597, omitted=1119, all steps)
+  Thinking by model (visible summary chars, all logged steps):
+    gemini-4-carbon-high: n=83, visible=65, omitted=18, p50/p95=548 / 3,677 chars
+    gemini-4-neon-high: n=1565, visible=782, omitted=783, p50/p95=312 / 1,648 chars
+    gemini-4-neon-xhigh: n=1058, visible=749, omitted=309, p50/p95=356 / 3,028 chars
+    gemini-helium-xhigh: n=10, visible=1, omitted=9, p50/p95=2,851 / 2,851 chars
   Shadow routes:      0
-  Off-Neon switches:  0
-  Context bloat hits: 0
+  Off-Neon switches:  2
+  Context bloat hits: 150
   Thinking collapses: 0
 ```
+
+Per-model thinking lines report visible summary character lengths across all logged steps (including tool calls) alongside omitted-summary counts, providing a local screening signal rather than direct token billing counts.
 
 Two state files are created automatically under `~/.local/state/keep-neon-smart/`:
 
@@ -104,12 +111,13 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
 }
 ```
 
-Set `warn_on_non_neon_model` to `true` for a turn-1 warning on any non-Neon chat, or set `block_on_non_neon_model` to `true` to stop every non-Neon turn before Antigravity sends the prompt. Set `max_context_tokens` to `0` to disable the warm-context ceiling. Set `block_on_off_neon_switch`, `block_on_cold_resume`, or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution.
+Set `warn_on_non_neon_model` and `block_on_off_neon_switch` to `true` to warn on non-Neon turns and stop visible switches off Neon while still allowing intentional non-Neon chats. Under that pair, another model can still run on turn 1 or after a mid-turn runtime swap, so open a new chat if a session stays off Neon. Set `block_on_non_neon_model` to `true` only when you want to stop every turn whose payload names a non-Neon model across all Antigravity projects, including Orchestrator and intentional non-Neon chats. Set `max_context_tokens` to `0` to disable the warm-context ceiling, or set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution.
 
 ## How it works and limitations
 
 - **Local hook mechanics:** The hook uses only standard Python modules and makes no network calls. It runs on Antigravity `PreInvocation` and `PostInvocation` events, adding roughly 100 to 150 ms per turn across two subprocess calls capped at 5 s each. Each invocation parses `PLANNER_RESPONSE` entries in local `transcript.jsonl` files and returns Antigravity `injectSteps` system instructions so pre-turn warnings print on the current reply and post-turn warnings print on the next step or reply. For model-switch warnings, the injected instruction explicitly overrides Antigravity `USER_SETTINGS_CHANGE` notices that tell the model not to mention model changes.
 - **Transcript visibility boundary:** `keep-neon-smart` only inspects model names that Antigravity writes to hook payloads and `transcript.jsonl`. It cannot detect hidden server-side model swaps that Antigravity omits from local logs.
+- **Outgoing request boundary:** At `PreInvocation` and `PostInvocation`, `keep-neon-smart` inspects reported model IDs to inject warnings or stop turns, and it does not rewrite outgoing `CreateConversation` or subagent `"pro"` payloads. Pin an explicit Neon model ID in your client settings (or pair with an outgoing client patch) to prevent turn-0 alias redirects.
 - **Mechanical telemetry only:** The hook tracks cache, context, routing, and thinking signals. Because a warm, short turn can still contain a logic or math bug, use manual review or a second model when high-stakes verification is needed.
 - **Empirical defaults:** Prompt-cache lifetime is managed server-side, so the default cutoffs (`45,000` uncached tokens, `35` idle minutes, `250,000` total tokens) are starting values that you can adjust from your own `--report` history.
 
