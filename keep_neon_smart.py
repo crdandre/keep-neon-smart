@@ -43,10 +43,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "alert_cooldown_minutes": 30,
     "shadow_model_suffixes": ["-s"],
     "neon_model_prefixes": ["gemini-4-neon"],
-    "allowed_off_neon_prefixes": [],
+    "allowed_non_neon_prefixes": [],
     "warn_on_non_neon_model": False,
     "block_on_non_neon_model": False,
-    "block_on_off_neon_switch": False,
+    "block_switch_from_neon": False,
     "block_on_cold_resume": False,
     "block_on_large_paste": False,
     "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
@@ -62,6 +62,12 @@ def load_config(config_path: Path | None = None) -> dict[str, Any]:
             loaded = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(loaded, dict):
                 cfg.update(loaded)
+                if "allowed_non_neon_prefixes" not in loaded and "allowed_off_neon_prefixes" in loaded:
+                    cfg["allowed_non_neon_prefixes"] = loaded["allowed_off_neon_prefixes"]
+                cfg.pop("allowed_off_neon_prefixes", None)
+                if "block_switch_from_neon" not in loaded and "block_on_off_neon_switch" in loaded:
+                    cfg["block_switch_from_neon"] = loaded["block_on_off_neon_switch"]
+                cfg.pop("block_on_off_neon_switch", None)
             else:
                 print(
                     f"[keep-neon-smart] Warning: config at {path} is not a JSON object. Using defaults.",
@@ -102,11 +108,26 @@ def is_neon_model(model: str, cfg: dict[str, Any]) -> bool:
     return any(low.startswith(prefix) for prefix in prefixes)
 
 
+def get_allowed_non_neon_prefixes(cfg: dict[str, Any]) -> list[str]:
+    raw = cfg.get("allowed_non_neon_prefixes")
+    if not raw and "allowed_off_neon_prefixes" in cfg:
+        raw = cfg.get("allowed_off_neon_prefixes")
+    return [str(p).lower() for p in (raw or [])]
+
+
+def should_block_switch_from_neon(cfg: dict[str, Any]) -> bool:
+    if bool(cfg.get("block_switch_from_neon")):
+        return True
+    if "block_on_off_neon_switch" in cfg:
+        return bool(cfg.get("block_on_off_neon_switch"))
+    return False
+
+
 def is_allowed_off_neon(model: str, cfg: dict[str, Any]) -> bool:
     low = (model or "").strip().lower()
     if not low:
         return False
-    prefixes = [str(p).lower() for p in cfg.get("allowed_off_neon_prefixes", [])]
+    prefixes = get_allowed_non_neon_prefixes(cfg)
     return any(low.startswith(prefix) for prefix in prefixes)
 
 
@@ -177,8 +198,10 @@ def is_compact_command(raw_input: str) -> bool:
 
 def _scan_latest_planner_and_checkpoint(
     lines: list[str],
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    cfg: dict[str, Any],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
     newer_checkpoint: dict[str, Any] | None = None
+    last_planner: dict[str, Any] | None = None
     for line in reversed(lines):
         line = line.strip()
         if not line:
@@ -190,21 +213,28 @@ def _scan_latest_planner_and_checkpoint(
         if not isinstance(obj, dict):
             continue
         step_type = obj.get("type")
-        if step_type == "CHECKPOINT" and newer_checkpoint is None:
-            newer_checkpoint = obj
+        if step_type == "CHECKPOINT":
+            if last_planner is None and newer_checkpoint is None:
+                newer_checkpoint = obj
         elif step_type == "PLANNER_RESPONSE":
-            return obj, newer_checkpoint
-    return None, newer_checkpoint
+            if last_planner is None:
+                last_planner = obj
+            step_model = str(obj.get("model") or "").strip()
+            if step_model and is_neon_model(step_model, cfg):
+                return last_planner, newer_checkpoint, step_model
+    return last_planner, newer_checkpoint, ""
 
 
 def read_pre_invocation_context(
     transcript_path: str | Path | None,
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    cfg: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str]:
     if not transcript_path:
-        return None, None
+        return None, None, ""
     path = Path(str(transcript_path)).expanduser()
     if not path.is_file():
-        return None, None
+        return None, None, ""
+    cfg_eff = cfg if cfg is not None else DEFAULT_CONFIG
     try:
         size = path.stat().st_size
         chunk_bytes = min(size, 262_144)
@@ -215,19 +245,19 @@ def read_pre_invocation_context(
         lines = raw.splitlines()
         if size > chunk_bytes and lines:
             lines = lines[1:]
-        planner, checkpoint = _scan_latest_planner_and_checkpoint(lines)
-        if planner is not None:
-            return planner, checkpoint
+        planner, checkpoint, last_neon = _scan_latest_planner_and_checkpoint(lines, cfg_eff)
+        if planner is not None and (last_neon or size <= chunk_bytes):
+            return planner, checkpoint, last_neon
         if size > chunk_bytes:
             full_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            return _scan_latest_planner_and_checkpoint(full_lines)
-        return None, checkpoint
+            return _scan_latest_planner_and_checkpoint(full_lines, cfg_eff)
+        return planner, checkpoint, last_neon
     except Exception:
-        return None, None
+        return None, None, ""
 
 
 def read_last_planner_step(transcript_path: str | Path | None) -> dict[str, Any] | None:
-    planner, _ = read_pre_invocation_context(transcript_path)
+    planner, _, _ = read_pre_invocation_context(transcript_path)
     return planner
 
 
@@ -383,24 +413,36 @@ def handle_pre_invocation(
     idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 35))
     block_non_neon = bool(cfg.get("block_on_non_neon_model"))
     compact_cmd = is_compact_command(last_user_input)
-    last_step, newer_checkpoint = read_pre_invocation_context(transcript_path)
+    last_step, newer_checkpoint, prior_neon_model = read_pre_invocation_context(transcript_path, cfg)
+    if (
+        not prior_neon_model
+        and model_name.strip()
+        and not is_neon_model(model_name, cfg)
+        and not is_allowed_off_neon(model_name, cfg)
+    ):
+        prior_state = load_state(Path(str(cfg["state_path"])).expanduser())
+        prior_neon_model = str(
+            prior_state.get("conversations", {}).get(conv_id, {}).get("last_neon_model") or ""
+        ).strip()
+
     switched_off_neon = False
-    if last_step is not None or newer_checkpoint is not None:
+    if last_step is not None or newer_checkpoint is not None or prior_neon_model:
         prev_model = str(last_step.get("model") or "").strip() if last_step is not None else ""
-        if prev_model and is_model_switched_off_neon(prev_model, model_name, cfg):
+        off_neon_source = prev_model if is_neon_model(prev_model, cfg) else prior_neon_model
+        if off_neon_source and is_model_switched_off_neon(off_neon_source, model_name, cfg):
             switched_off_neon = True
-            enforce_off_neon_block = bool(cfg.get("block_on_off_neon_switch")) or block_non_neon
+            enforce_off_neon_block = should_block_switch_from_neon(cfg) or block_non_neon
             off_neon_tail = (
                 "Turn stopped. Reselect Neon (open a new chat if it stays off Neon), "
-                "or disable off-Neon blocking in thresholds.json."
+                "or set block_switch_from_neon to false in thresholds.json."
                 if enforce_off_neon_block
                 else "If unintended, reselect Neon (open a new chat if the next turn stays off Neon)."
             )
             alert_items.append(
                 (
                     "model_switched_off_neon",
-                    f"model_switched_off_neon:{prev_model.lower()}->{model_name.strip().lower()}",
-                    f"[Keep Neon Smart] Model switched off Neon ({prev_model} to {model_name.strip()}). "
+                    f"off_neon:{model_name.strip().lower()}",
+                    f"[Keep Neon Smart] Model switched off Neon ({off_neon_source} to {model_name.strip()}). "
                     f"{off_neon_tail}",
                     enforce_off_neon_block,
                 )
@@ -483,7 +525,10 @@ def handle_pre_invocation(
     state_path = Path(str(cfg["state_path"])).expanduser()
     cooldown_min = float(cfg.get("alert_cooldown_minutes", 30))
     dedup_keys = [dk for _, dk, _, _ in alert_items]
-    pre_ep_keys = {"cold_cache"} | {dk for dk in dedup_keys if dk.startswith("non_neon_model:")}
+    pre_ep_keys = {"cold_cache"} | {
+        dk for dk in dedup_keys if dk.startswith(("non_neon_model:", "off_neon:"))
+    }
+    pre_activate_keys = {dk for dk in dedup_keys if dk.startswith("off_neon:")}
     with state_lock(state_path):
         state = load_state(state_path)
         conv_state = state["conversations"].setdefault(conv_id, {})
@@ -494,7 +539,7 @@ def handle_pre_invocation(
                 now,
                 cooldown_min,
                 check_episode_keys=pre_ep_keys,
-                activate_episode_keys=set(),
+                activate_episode_keys=pre_activate_keys,
             )
         )
         save_state(state_path, state)
@@ -623,20 +668,22 @@ def handle_post_invocation(
                     continue
                 if ep_str == "context_bloat" and bloat_recovered:
                     continue
-                if ep_str.startswith("non_neon_model:") and neon_actual:
+                if ep_str.startswith(("non_neon_model:", "off_neon:")) and neon_actual:
                     continue
                 kept_ep.append(ep_str)
             conv_state["active_episodes"] = kept_ep
 
         prev_logged_model = str(conv_state.get("last_model") or "").strip()
+        prev_neon_logged = str(conv_state.get("last_neon_model") or "").strip()
+        off_source_post = prev_logged_model if is_neon_model(prev_logged_model, cfg) else prev_neon_logged
         switched_off_neon = False
-        if not shadow_hit and is_model_switched_off_neon(prev_logged_model, actual_model, cfg):
+        if not shadow_hit and off_source_post and is_model_switched_off_neon(off_source_post, actual_model, cfg):
             switched_off_neon = True
             alert_items.append(
                 (
                     "model_switched_off_neon",
-                    f"model_switched_off_neon:{prev_logged_model.lower()}->{actual_model.strip().lower()}",
-                    f"[Keep Neon Smart] Model switched off Neon ({prev_logged_model} to {actual_model.strip()}). "
+                    f"off_neon:{actual_model.strip().lower()}",
+                    f"[Keep Neon Smart] Model switched off Neon ({off_source_post} to {actual_model.strip()}). "
                     "If unintended, reselect Neon (open a new chat if the next turn stays off Neon).",
                 )
             )
@@ -678,9 +725,13 @@ def handle_post_invocation(
         conv_state["last_logged_step"] = step_index
         if actual_model.strip():
             conv_state["last_model"] = actual_model.strip()
+        if is_neon_model(actual_model, cfg) and actual_model.strip():
+            conv_state["last_neon_model"] = actual_model.strip()
+        elif is_neon_model(requested_model, cfg) and requested_model.strip():
+            conv_state["last_neon_model"] = requested_model.strip()
         post_dedup_keys = [dk for _, dk, _ in alert_items]
         post_ep_keys = {"cold_cache", "context_bloat"} | {
-            dk for dk in post_dedup_keys if dk.startswith("non_neon_model:")
+            dk for dk in post_dedup_keys if dk.startswith(("non_neon_model:", "off_neon:"))
         }
         fresh_keys = set(
             _mark_and_filter_new_alerts(
@@ -692,6 +743,15 @@ def handle_post_invocation(
                 activate_episode_keys=post_ep_keys,
             )
         )
+        if (
+            shadow_hit
+            and actual_model.strip()
+            and not is_neon_model(actual_model, cfg)
+            and not is_allowed_off_neon(actual_model, cfg)
+        ):
+            ep_set = {str(k) for k in (conv_state.get("active_episodes") or [])}
+            ep_set.add(f"off_neon:{actual_model.strip().lower()}")
+            conv_state["active_episodes"] = sorted(ep_set)
         save_state(state_path, state)
 
     fresh_items = [(tag, m) for tag, dk, m in alert_items if dk in fresh_keys]

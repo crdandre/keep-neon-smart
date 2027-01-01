@@ -47,7 +47,7 @@ Run `python3 keep_neon_smart.py --scan --days 7` (or pass `--scan-dir PATH`) bef
 | :--- | :--- | :--- |
 | **Cold cache likely** | `>= 45,000` tokens after `>= 35` min idle | Run `/compact` before heavy reasoning (can optionally stop the turn). |
 | **Mid-chat model switch** | Model or tier change into Neon at `>= 45,000` tokens | Run `/compact` before heavy reasoning (can optionally stop the turn). |
-| **Model switched off Neon** | Prior turn on Neon, next turn on a non-Neon model (any size) | Reselect Neon if unintended, or open a new chat if it stays off Neon (can optionally stop the turn). |
+| **Model switched off Neon** | Any prior Neon turn in the chat, next turn on an unallowed non-Neon model (any size) | Reselect Neon if unintended, or open a new chat if it stays off Neon (can stop Turn 1 pre-turn switches and Turn 2+ sticky sessions). |
 | **Large paste** | `>= 40,000` pasted characters | Save large dumps to a file instead of pasting directly into chat (can optionally stop the turn). |
 | **Cache miss** | `>= 45,000` tokens re-sent uncached | Run `/compact` before your next heavy turn. |
 | **Large conversation context** | `>= 250,000` total tokens (warm or cold) | Run `/compact` soon to avoid cache resets. |
@@ -112,10 +112,10 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
   "alert_cooldown_minutes": 30,
   "shadow_model_suffixes": ["-s"],
   "neon_model_prefixes": ["gemini-4-neon"],
-  "allowed_off_neon_prefixes": [],
+  "allowed_non_neon_prefixes": [],
   "warn_on_non_neon_model": false,
   "block_on_non_neon_model": false,
-  "block_on_off_neon_switch": false,
+  "block_switch_from_neon": false,
   "block_on_cold_resume": false,
   "block_on_large_paste": false,
   "ledger_path": "~/.local/state/keep-neon-smart/telemetry.jsonl",
@@ -123,7 +123,7 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
 }
 ```
 
-Set `warn_on_non_neon_model` and `block_on_off_neon_switch` to `true` to warn on non-Neon turns and stop visible switches off Neon while still allowing intentional non-Neon chats. Subagents open a fresh `conversationId`, so set `warn_on_non_neon_model` to `true` (paired with `allowed_off_neon_prefixes`) to catch turn-1 Helium or Hydrogen subagents. Add model prefixes such as `"gemini-4-carbon"` to `allowed_off_neon_prefixes` to suppress switch warnings when you intentionally select another model while still catching silent Helium, Hydrogen, or Flash downgrades. Plan-and-Execute users can also add `"gemini-helium-high"` to `allowed_off_neon_prefixes` so intentional execution blocks stay quiet while `"pro"` redirects to `gemini-helium-tiered-xhigh` still trigger warnings. Under that pair, another model can still run on turn 1 or after a mid-turn runtime swap, so open a new chat if a session stays off Neon. Set `block_on_non_neon_model` to `true` only when you want to stop every turn whose payload names a non-Neon model across all Antigravity projects, including Orchestrator and intentional non-Neon chats. Set `max_context_tokens` to `0` to disable the warm-context ceiling. Set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution (explicit `/compact` commands still pass through under `block_on_cold_resume`).
+For standard Neon coding chats, set `"block_switch_from_neon": true` so silent downgrades to Helium, Hydrogen, or Flash stop before executing. Out of the box, `block_switch_from_neon` ships as `false` so Antigravity's built-in Plan-and-Execute mode (which intentionally runs execution blocks on `gemini-helium-high`) and manual switches to Carbon do not stop unexpectedly. Add `"gemini-4-carbon"` to `allowed_non_neon_prefixes` to allow intentional Carbon turns under `"block_switch_from_neon": true`, and Plan-and-Execute users can add `"gemini-helium-high"` so intentional execution blocks pass while `"pro"` redirects to `gemini-helium-tiered-xhigh` still stop or warn. If Antigravity swaps a Neon request to Helium mid-flight on Turn 1, `PostInvocation` flags that reply immediately and `"block_switch_from_neon": true` stops Turn 2 and every subsequent downgraded turn until Neon is restored. Subagents open a fresh `conversationId`, so set `warn_on_non_neon_model` to `true` (paired with `allowed_non_neon_prefixes`) to catch turn-1 Helium or Hydrogen subagents. Set `block_on_non_neon_model` to `true` only when you want to stop every non-Neon turn across all Antigravity projects, including Turn-0 non-Neon chats and Orchestrator. Legacy config keys (`block_on_off_neon_switch` and `allowed_off_neon_prefixes`) remain supported as aliases. Set `max_context_tokens` to `0` to disable the warm-context ceiling, and set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution (explicit `/compact` commands still pass through under `block_on_cold_resume`).
 
 ## How it works and limitations
 

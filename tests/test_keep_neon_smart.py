@@ -1295,3 +1295,137 @@ def test_offline_benchmark_verification_passes_recorded_patches() -> None:
     assert proc.returncode == 0, proc.stderr
     assert "A_protected_neon_xhigh        : visible=2/2 | audit=2/2" in proc.stdout
     assert "B_downgraded_helium_high      : visible=2/2 | audit=0/2" in proc.stdout
+
+
+def test_mid_flight_swap_blocks_sticky_turn_2_and_migrates_legacy_config_keys(
+    tmp_path: Path,
+) -> None:
+    mod = _load_module()
+
+    # 1. Verify legacy config keys migrate cleanly when loaded from disk.
+    legacy_file = tmp_path / "legacy_thresholds.json"
+    legacy_file.write_text(
+        json.dumps(
+            {
+                "allowed_off_neon_prefixes": ["gemini-4-carbon"],
+                "block_on_off_neon_switch": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_legacy = mod.load_config(legacy_file)
+    assert loaded_legacy["allowed_non_neon_prefixes"] == ["gemini-4-carbon"]
+    assert loaded_legacy["block_switch_from_neon"] is True
+    assert "allowed_off_neon_prefixes" not in loaded_legacy
+    assert "block_on_off_neon_switch" not in loaded_legacy
+
+    # 2. Simulate Turn 0 mid-flight swap: PreInvocation asked for Neon XHigh, backend wrote Helium High.
+    now = datetime(2027, 1, 1, 23, 0, tzinfo=timezone.utc)
+    cfg = _base_cfg(tmp_path)
+    cfg["allowed_non_neon_prefixes"] = ["gemini-4-carbon"]
+    cfg["block_switch_from_neon"] = True
+    tx = tmp_path / "sticky_transcript.jsonl"
+
+    assert (
+        mod.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c-sticky",
+                "modelName": "gemini-4-neon-xhigh",
+                "lastUserInput": "Write solver",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now,
+        )
+        == {}
+    )
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now + timedelta(seconds=10)).isoformat(),
+                "model": "gemini-helium-high",
+                "input_tokens": 5000,
+                "cache_read_tokens": 0,
+                "output_tokens": 400,
+                "thinking": "Helium fallback." * 5,
+            }
+        ],
+    )
+    post_t1 = mod.handle_post_invocation(
+        {
+            "hookEventName": "PostInvocation",
+            "conversationId": "c-sticky",
+            "modelName": "gemini-4-neon-xhigh",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(seconds=10),
+    )
+    assert "Unexpected model route" in post_t1["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # Turn 2 arrives stuck on Helium High: block_switch_from_neon must stop Turn 2 (and Turn 3 retries)
+    # even though the immediately preceding transcript step was Helium -> Helium.
+    t2_block = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-sticky",
+            "modelName": "gemini-helium-high",
+            "lastUserInput": "Next step",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now + timedelta(seconds=30),
+    )
+    assert t2_block["terminationBehavior"] == "terminate"
+    assert "block_switch_from_neon" in t2_block["injectSteps"][0]["errorMessage"]["userMessage"]
+
+    # Allowed Carbon turn is still permitted, and reselecting Neon XHigh unblocks immediately.
+    assert (
+        mod.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c-sticky",
+                "modelName": "gemini-4-carbon-high",
+                "lastUserInput": "Quick Carbon check",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now + timedelta(seconds=35),
+        )
+        == {}
+    )
+    assert (
+        mod.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c-sticky",
+                "modelName": "gemini-4-neon-xhigh",
+                "lastUserInput": "Back on Neon",
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now + timedelta(seconds=40),
+        )
+        == {}
+    )
+
+    # In warning-only mode (block_switch_from_neon=False), Turn 2 does not double-nag after Turn 1's shadow_route.
+    cfg_warn = dict(cfg, block_switch_from_neon=False)
+    assert (
+        mod.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c-sticky",
+                "modelName": "gemini-helium-high",
+                "lastUserInput": "Next step",
+                "transcriptPath": str(tx),
+            },
+            cfg_warn,
+            now + timedelta(minutes=45),
+        )
+        == {}
+    )
