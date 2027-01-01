@@ -19,6 +19,15 @@ These silent quality drops usually happen in four everyday situations:
 
 `keep-neon-smart` warns you as soon as one of these happens so you can run `/compact`, move large pastes into files, confirm model changes, or double-check a suspicious reply. See [docs/INCIDENTS.md](docs/INCIDENTS.md) for verified community reports of these Antigravity and Neon failure modes and exact coverage boundaries.
 
+### Measured impact
+
+Across 12,183 local steps since Neon launched and 32 paired `agy` runs, acting on these alerts changed session outcomes in four concrete ways:
+
+- **Eliminated multi-hour downgraded runs:** Unintended Helium and Hydrogen steps fell from 26.4% (94 mid-chat switches off Neon) before installing the hook to 0.3% (0 mid-chat switches) afterward. In paired Python tests where every patch passed `pytest`, silent switches to Helium High left twice as many hidden production bugs under blind code audit (4/8 vs 2/8).
+- **Cut uncached input tokens by 31.9% with proactive `/compact`:** Across 54 live compactions, `/compact` shrank median context by 84% (320,062 to 50,601 tokens) while reading 99% from warm cache. Replaying 9,247 Neon steps with immediate `/compact` at the 250,000-token warning cut bloated turns from 46.9% to 1.3% and saved 47.3 million uncached input tokens.
+- **Stopped cold idle resends without blocking `/compact`:** Warning-only mode kept post-idle cache misses near 4.5% because the first turn after a 35-minute break already resends expired history uncached. Compacting while warm avoids that cold resend, and `block_on_cold_resume: true` stops uncompacted prompts after a break while letting `/compact` run and clear the warning.
+- **Caught silent truncation on 192 KB pastes:** Pasting over 192,159 bytes in one message caused Antigravity 1.6.4 to drop the prompt tail silently (0/8 tasks completed, burning over 1.2 million tokens per failed turn). The 40,000-character limit flags oversized pastes before you hit that cutoff.
+
 ## Quick start
 
 Requirements: Antigravity, Python 3.10 or newer, and macOS, Linux, or WSL (needed for locking files with `fcntl`).
@@ -114,7 +123,7 @@ Edit `thresholds.json` in the repository directory to tune any cutoff, or overri
 }
 ```
 
-Set `warn_on_non_neon_model` and `block_on_off_neon_switch` to `true` to warn on non-Neon turns and stop visible switches off Neon while still allowing intentional non-Neon chats. Subagents open a fresh `conversationId`, so set `warn_on_non_neon_model` to `true` (paired with `allowed_off_neon_prefixes`) to catch turn-1 Helium or Hydrogen subagents. Add model prefixes such as `"gemini-4-carbon"` to `allowed_off_neon_prefixes` to suppress switch warnings when you intentionally select another model while still catching silent Helium, Hydrogen, or Flash downgrades. Plan-and-Execute users can also add `"gemini-helium-high"` to `allowed_off_neon_prefixes` so intentional execution blocks stay quiet while `"pro"` redirects to `gemini-helium-tiered-xhigh` still trigger warnings. Under that pair, another model can still run on turn 1 or after a mid-turn runtime swap, so open a new chat if a session stays off Neon. Set `block_on_non_neon_model` to `true` only when you want to stop every turn whose payload names a non-Neon model across all Antigravity projects, including Orchestrator and intentional non-Neon chats. Set `max_context_tokens` to `0` to disable the warm-context ceiling, or set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution.
+Set `warn_on_non_neon_model` and `block_on_off_neon_switch` to `true` to warn on non-Neon turns and stop visible switches off Neon while still allowing intentional non-Neon chats. Subagents open a fresh `conversationId`, so set `warn_on_non_neon_model` to `true` (paired with `allowed_off_neon_prefixes`) to catch turn-1 Helium or Hydrogen subagents. Add model prefixes such as `"gemini-4-carbon"` to `allowed_off_neon_prefixes` to suppress switch warnings when you intentionally select another model while still catching silent Helium, Hydrogen, or Flash downgrades. Plan-and-Execute users can also add `"gemini-helium-high"` to `allowed_off_neon_prefixes` so intentional execution blocks stay quiet while `"pro"` redirects to `gemini-helium-tiered-xhigh` still trigger warnings. Under that pair, another model can still run on turn 1 or after a mid-turn runtime swap, so open a new chat if a session stays off Neon. Set `block_on_non_neon_model` to `true` only when you want to stop every turn whose payload names a non-Neon model across all Antigravity projects, including Orchestrator and intentional non-Neon chats. Set `max_context_tokens` to `0` to disable the warm-context ceiling. Set `block_on_cold_resume` or `block_on_large_paste` to `true` to stop those pre-turn conditions before execution (explicit `/compact` commands still pass through under `block_on_cold_resume`).
 
 ## How it works and limitations
 

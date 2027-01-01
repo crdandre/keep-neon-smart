@@ -167,12 +167,44 @@ def is_shadow_route(actual_model: str, requested_model: str, cfg: dict[str, Any]
     return False
 
 
-def read_last_planner_step(transcript_path: str | Path | None) -> dict[str, Any] | None:
+def is_compact_command(raw_input: str) -> bool:
+    text = (raw_input or "").strip()
+    if "<USER_REQUEST>" in text:
+        text = text.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0].strip()
+    low = text.lower()
+    return low == "/compact" or low.startswith(("/compact ", "/compact\n", "/compact\t"))
+
+
+def _scan_latest_planner_and_checkpoint(
+    lines: list[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    newer_checkpoint: dict[str, Any] | None = None
+    for line in reversed(lines):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        step_type = obj.get("type")
+        if step_type == "CHECKPOINT" and newer_checkpoint is None:
+            newer_checkpoint = obj
+        elif step_type == "PLANNER_RESPONSE":
+            return obj, newer_checkpoint
+    return None, newer_checkpoint
+
+
+def read_pre_invocation_context(
+    transcript_path: str | Path | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     if not transcript_path:
-        return None
+        return None, None
     path = Path(str(transcript_path)).expanduser()
     if not path.is_file():
-        return None
+        return None, None
     try:
         size = path.stat().st_size
         chunk_bytes = min(size, 262_144)
@@ -183,30 +215,20 @@ def read_last_planner_step(transcript_path: str | Path | None) -> dict[str, Any]
         lines = raw.splitlines()
         if size > chunk_bytes and lines:
             lines = lines[1:]
-        for line in reversed(lines):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
-                return obj
+        planner, checkpoint = _scan_latest_planner_and_checkpoint(lines)
+        if planner is not None:
+            return planner, checkpoint
         if size > chunk_bytes:
-            for line in reversed(path.read_text(encoding="utf-8", errors="replace").splitlines()):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict) and obj.get("type") == "PLANNER_RESPONSE":
-                    return obj
+            full_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return _scan_latest_planner_and_checkpoint(full_lines)
+        return None, checkpoint
     except Exception:
-        return None
-    return None
+        return None, None
+
+
+def read_last_planner_step(transcript_path: str | Path | None) -> dict[str, Any] | None:
+    planner, _ = read_pre_invocation_context(transcript_path)
+    return planner
 
 
 @contextmanager
@@ -360,11 +382,12 @@ def handle_pre_invocation(
     cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
     idle_limit = float(cfg.get("idle_minutes_for_cold_resume", 35))
     block_non_neon = bool(cfg.get("block_on_non_neon_model"))
-    last_step = read_last_planner_step(transcript_path)
+    compact_cmd = is_compact_command(last_user_input)
+    last_step, newer_checkpoint = read_pre_invocation_context(transcript_path)
     switched_off_neon = False
-    if last_step is not None:
-        prev_model = str(last_step.get("model") or "").strip()
-        if is_model_switched_off_neon(prev_model, model_name, cfg):
+    if last_step is not None or newer_checkpoint is not None:
+        prev_model = str(last_step.get("model") or "").strip() if last_step is not None else ""
+        if prev_model and is_model_switched_off_neon(prev_model, model_name, cfg):
             switched_off_neon = True
             enforce_off_neon_block = bool(cfg.get("block_on_off_neon_switch")) or block_non_neon
             off_neon_tail = (
@@ -383,12 +406,24 @@ def handle_pre_invocation(
                 )
             )
         step_model = prev_model or model_name
-        if not switched_off_neon and (is_neon_model(step_model, cfg) or is_neon_model(model_name, cfg)):
-            in_tok = int(last_step.get("input_tokens") or 0)
-            cache_tok = int(last_step.get("cache_read_tokens") or 0)
-            total_ctx = in_tok + cache_tok
+        if (
+            not compact_cmd
+            and not switched_off_neon
+            and (is_neon_model(step_model, cfg) or is_neon_model(model_name, cfg))
+        ):
+            if newer_checkpoint is not None:
+                total_ctx = int(newer_checkpoint.get("output_tokens") or 0)
+                created = parse_iso_utc(newer_checkpoint.get("created_at"))
+            elif last_step is not None:
+                in_tok = int(last_step.get("input_tokens") or 0)
+                cache_tok = int(last_step.get("cache_read_tokens") or 0)
+                total_ctx = in_tok + cache_tok
+                created = parse_iso_utc(last_step.get("created_at"))
+            else:
+                total_ctx = 0
+                created = None
             if total_ctx >= cold_limit:
-                if is_model_switch_cold(prev_model, model_name, cfg):
+                if prev_model and is_model_switch_cold(prev_model, model_name, cfg):
                     alert_items.append(
                         (
                             "model_switch_cold",
@@ -400,7 +435,6 @@ def handle_pre_invocation(
                         )
                     )
                 else:
-                    created = parse_iso_utc(last_step.get("created_at"))
                     idle_min = ((now - created).total_seconds() / 60.0) if created else 0.0
                     if idle_min >= idle_limit:
                         alert_items.append(
@@ -580,7 +614,7 @@ def handle_post_invocation(
         raw_ep = conv_state.get("active_episodes")
         if isinstance(raw_ep, list) and raw_ep:
             neon_actual = is_neon_model(actual_model, cfg)
-            warm_recovered = neon_actual and cache_tok > 0 and in_tok < cold_limit
+            warm_recovered = neon_actual and in_tok < cold_limit
             bloat_recovered = max_ctx_limit <= 0 or total_ctx < max_ctx_limit
             kept_ep: list[str] = []
             for ep_key in raw_ep:

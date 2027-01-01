@@ -1165,3 +1165,112 @@ def test_read_only_scan_summarizes_existing_transcripts_with_anonymized_ids_and_
     assert "secret-uuid" not in out
     assert not Path(cfg["ledger_path"]).exists()
     assert not Path(cfg["state_path"]).exists()
+
+
+def test_block_on_cold_resume_allows_compact_command_and_recognizes_checkpoint_recovery(
+    tmp_path: Path,
+) -> None:
+    mod = _load_module()
+    cfg = _base_cfg(tmp_path)
+    cfg["block_on_cold_resume"] = True
+    cfg["block_on_off_neon_switch"] = True
+    now = datetime(2027, 1, 1, 22, 0, tzinfo=timezone.utc)
+    tx = tmp_path / "transcript.jsonl"
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now - timedelta(minutes=50)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 4000,
+                "cache_read_tokens": 380000,
+                "output_tokens": 600,
+                "thinking": "Deep reasoning." * 10,
+            }
+        ],
+    )
+
+    # 1. Normal heavy prompt after 50m idle is blocked when block_on_cold_resume=True.
+    blocked = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-compact",
+            "modelName": "gemini-4-neon-xhigh",
+            "lastUserInput": "Implement the new solver preconditioner",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    )
+    assert blocked["terminationBehavior"] == "terminate"
+
+    # 2. Running /compact (bare or wrapped in <USER_REQUEST>) is exempted so the user can recover.
+    for raw_cmd in ("/compact", "<USER_REQUEST>\n/compact\n</USER_REQUEST>", "/compact focus on solver"):
+        allowed_compact = mod.handle_pre_invocation(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "c-compact",
+                "modelName": "gemini-4-neon-xhigh",
+                "lastUserInput": raw_cmd,
+                "transcriptPath": str(tx),
+            },
+            cfg,
+            now,
+        )
+        assert allowed_compact == {}
+
+    # 3. After Antigravity writes a CHECKPOINT entry (~5.5k summary tokens), the next prompt is unblocked
+    #    even if sent 45m later, while an off-Neon switch to Helium still remembers prev_model and blocks!
+    _write_transcript(
+        tx,
+        [
+            {
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "created_at": (now - timedelta(minutes=95)).isoformat(),
+                "model": "gemini-4-neon-xhigh",
+                "input_tokens": 4000,
+                "cache_read_tokens": 380000,
+                "output_tokens": 600,
+                "thinking": "Deep reasoning." * 10,
+            },
+            {
+                "step_index": 12,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": (now - timedelta(minutes=45)).isoformat(),
+                "input_tokens": 384000,
+                "cache_read_tokens": 0,
+                "output_tokens": 5473,
+                "content": "# Resuming from a compaction",
+            },
+        ],
+    )
+    after_cp = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-compact",
+            "modelName": "gemini-4-neon-xhigh",
+            "lastUserInput": "Implement the new solver preconditioner",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    )
+    assert after_cp == {}
+
+    off_neon_after_cp = mod.handle_pre_invocation(
+        {
+            "hookEventName": "PreInvocation",
+            "conversationId": "c-compact",
+            "modelName": "gemini-helium-high",
+            "lastUserInput": "Implement the new solver preconditioner",
+            "transcriptPath": str(tx),
+        },
+        cfg,
+        now,
+    )
+    assert off_neon_after_cp["terminationBehavior"] == "terminate"
