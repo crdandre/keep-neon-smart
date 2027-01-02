@@ -1429,3 +1429,133 @@ def test_mid_flight_swap_blocks_sticky_turn_2_and_migrates_legacy_config_keys(
         )
         == {}
     )
+
+
+def test_scan_date_range_filters_and_untruncated_thinking_tokens(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "thresholds.json"
+    cfg = _base_cfg(tmp_path)
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    s_dir = tmp_path / "brain" / "sess-range" / ".system_generated" / "logs"
+    s_dir.mkdir(parents=True)
+    tx_compact = s_dir / "transcript.jsonl"
+    tx_full = s_dir / "transcript_full.jsonl"
+
+    # Compact transcript has 1 pre-window step (Dec 25, truncated content) and 1 post-window step (Dec 29, cold >=45k).
+    _write_transcript(
+        tx_compact,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-25T15:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 2000,
+                "cache_read_tokens": 30000,
+                "output_tokens": 2500,
+                "content": "short preview",
+                "truncated_fields": ["content"],
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T18:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 60000,
+                "cache_read_tokens": 0,
+                "output_tokens": 300,
+                "content": "a" * 800,
+            },
+        ],
+    )
+    # Full transcript has the untruncated 2,000-char (500-token) content for step 1 -> est_thinking = 2500 - 500 = 2000 tok.
+    _write_transcript(
+        tx_full,
+        [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-25T15:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 2000,
+                "cache_read_tokens": 30000,
+                "output_tokens": 2500,
+                "content": "b" * 2000,
+            },
+            {
+                "step_index": 3,
+                "type": "PLANNER_RESPONSE",
+                "created_at": "2026-12-29T18:00:00Z",
+                "model": "gemini-4-neon-high",
+                "input_tokens": 60000,
+                "cache_read_tokens": 0,
+                "output_tokens": 300,
+                "content": "a" * 800,
+            },
+        ],
+    )
+
+    p_pre = subprocess.run(
+        [
+            sys.executable,
+            str(HOOK_PATH),
+            "--config",
+            str(cfg_path),
+            "--scan",
+            "--scan-dir",
+            str(tmp_path / "brain"),
+            "--since",
+            "2026-12-23",
+            "--until",
+            "2026-12-27",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_pre.returncode == 0, p_pre.stderr
+    assert "window=2026-12-23..2026-12-27, sessions=1" in p_pre.stdout
+    assert "Thinking tok p50/p90:   2,000 / 2,000 tok (mean=2,000" in p_pre.stdout
+    assert "warm=2,000 / 2,000 (n=1), cold=n/a (n=0)" in p_pre.stdout
+
+    p_post = subprocess.run(
+        [
+            sys.executable,
+            str(HOOK_PATH),
+            "--config",
+            str(cfg_path),
+            "--scan",
+            "--scan-dir",
+            str(tmp_path / "brain"),
+            "--since",
+            "2026-12-28",
+            "--until",
+            "2026-12-30",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_post.returncode == 0, p_post.stderr
+    assert "window=2026-12-28..2026-12-30, sessions=1" in p_post.stdout
+    assert "Thinking tok p50/p90:   100 / 100 tok (mean=100" in p_post.stdout
+    assert "warm=n/a (n=0), cold=100 / 100 (n=1)" in p_post.stdout
+
+    # Invalid range (--since > --until) returns exit code 2.
+    p_bad = subprocess.run(
+        [
+            sys.executable,
+            str(HOOK_PATH),
+            "--config",
+            str(cfg_path),
+            "--scan",
+            "--since",
+            "2026-12-30",
+            "--until",
+            "2026-12-23",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p_bad.returncode == 2

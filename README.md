@@ -59,12 +59,13 @@ Cold-cache, context-bloat, and non-Neon warnings fire once per episode (avoiding
 
 ## Checking session telemetry
 
-Use `--scan` to audit existing `transcript.jsonl` files across all local Antigravity and subagent sessions without modifying state, and use `--report` to summarize live hook telemetry recorded after installation:
+Use `--scan` to audit existing `transcript.jsonl` files across all local Antigravity and subagent sessions without modifying state, and use `--report` to summarize live hook telemetry recorded after installation. Pass `--since YYYY-MM-DD` and `--until YYYY-MM-DD` (inclusive UTC dates) to compare specific date ranges such as before and after a client or backend update:
 
 ```bash
 python3 keep_neon_smart.py --scan --days 7
+python3 keep_neon_smart.py --scan --since 2026-12-23 --until 2026-12-27
+python3 keep_neon_smart.py --scan --since 2026-12-28 --until 2026-12-30
 python3 keep_neon_smart.py --report --days 7
-python3 keep_neon_smart.py --report --days 30
 python3 keep_neon_smart.py --report --days 0
 ```
 
@@ -88,7 +89,7 @@ Keep Neon Smart Telemetry Report (~/.local/state/keep-neon-smart/telemetry.jsonl
   Thinking collapses: 0
 ```
 
-Per-model thinking lines report visible summary character lengths across all logged steps (including tool calls) alongside omitted-summary counts, providing a local screening signal rather than direct token billing counts.
+`--scan` estimates actual `thinking_tokens` across all steps (`output_tokens` minus visible text and tool-call tokens, resolving truncated steps from `transcript_full.jsonl` when present) and separates warm (`< 45,000` uncached) from cold (`>= 45,000` uncached) turns for each model. Both `--scan` and `--report` also print visible `thinking` summary character lengths alongside omitted-summary counts.
 
 Two state files are created automatically under `~/.local/state/keep-neon-smart/`:
 

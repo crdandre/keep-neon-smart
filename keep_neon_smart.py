@@ -100,6 +100,56 @@ def parse_iso_utc(raw: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+def parse_date_bound(raw: str, is_end: bool = False) -> datetime:
+    text = (raw or "").strip()
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            dt = datetime.fromisoformat(text).replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise ValueError(f"Invalid date '{raw}' (expected YYYY-MM-DD or ISO-8601)") from exc
+        if is_end:
+            return dt + timedelta(days=1) - timedelta(microseconds=1)
+        return dt
+    parsed = parse_iso_utc(text)
+    if parsed is None:
+        raise ValueError(f"Invalid date/timestamp '{raw}' (expected YYYY-MM-DD or ISO-8601)")
+    return parsed
+
+
+def resolve_time_window(
+    days: int,
+    since: str | None = None,
+    until: str | None = None,
+) -> tuple[datetime | None, datetime | None, str]:
+    since_clean = (since or "").strip()
+    until_clean = (until or "").strip()
+    if since_clean or until_clean:
+        since_dt = parse_date_bound(since_clean, is_end=False) if since_clean else None
+        until_dt = parse_date_bound(until_clean, is_end=True) if until_clean else None
+        if since_dt is not None and until_dt is not None and since_dt > until_dt:
+            raise ValueError(f"--since ({since_clean}) must not be after --until ({until_clean})")
+        label = f"{since_clean or 'start'}..{until_clean or 'now'}"
+        return since_dt, until_dt, label
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
+    return cutoff, None, f"{days}d"
+
+
+def estimate_step_thinking_tokens(step: dict[str, Any]) -> int | None:
+    tfields = step.get("truncated_fields") or []
+    if "content" in tfields or "tool_calls" in tfields:
+        return None
+    if step.get("output_tokens") is None:
+        return None
+    out_tok = int(step.get("output_tokens") or 0)
+    if out_tok <= 0:
+        return 0
+    content = step.get("content")
+    c_chars = len(content) if isinstance(content, str) else 0
+    tcalls = step.get("tool_calls")
+    tc_chars = len(json.dumps(tcalls, ensure_ascii=False)) if tcalls else 0
+    return max(0, out_tok - int(round((c_chars + tc_chars) / 4.0)))
+
+
 def is_neon_model(model: str, cfg: dict[str, Any]) -> bool:
     low = (model or "").strip().lower()
     if not low:
@@ -705,6 +755,14 @@ def handle_post_invocation(
                 )
             )
 
+        est_think_tok = estimate_step_thinking_tokens(last_step)
+        if est_think_tok is None and event.get("transcriptPath"):
+            full_tx = Path(str(event["transcriptPath"])).expanduser().with_name("transcript_full.jsonl")
+            if full_tx.is_file():
+                full_step = read_last_planner_step(full_tx)
+                if full_step is not None and full_step.get("step_index") == raw_step:
+                    est_think_tok = estimate_step_thinking_tokens(full_step)
+
         record = {
             "ts": now.isoformat(),
             "conversation_id": conv_id,
@@ -716,6 +774,7 @@ def handle_post_invocation(
             "total_context": total_ctx,
             "output_tokens": out_tok,
             "thinking_chars": thinking_chars,
+            "est_thinking_tokens": est_think_tok,
             "is_cold": is_cold,
             "alerts": [tag for tag, _, _ in alert_items],
         }
@@ -775,13 +834,29 @@ def _format_p50_p95(values: list[int], suffix: str = "") -> str:
     return f"{_percentile(values, 50):,} / {_percentile(values, 95):,}{suffix}"
 
 
-def print_report(cfg: dict[str, Any], days: int) -> int:
+def _format_p50_p90(values: list[int], suffix: str = "") -> str:
+    if not values:
+        return "n/a"
+    return f"{_percentile(values, 50):,} / {_percentile(values, 90):,}{suffix}"
+
+
+def print_report(
+    cfg: dict[str, Any],
+    days: int,
+    since: str | None = None,
+    until: str | None = None,
+) -> int:
+    try:
+        since_dt, until_dt, win_label = resolve_time_window(days, since, until)
+    except ValueError as exc:
+        print(f"[keep-neon-smart] Error: {exc}", file=sys.stderr)
+        return 2
+
     ledger_path = Path(str(cfg["ledger_path"])).expanduser()
     if not ledger_path.is_file():
         print(f"No telemetry recorded yet at {ledger_path}")
         return 0
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
     rows: list[dict[str, Any]] = []
     for line in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = line.strip()
@@ -791,41 +866,62 @@ def print_report(cfg: dict[str, Any], days: int) -> int:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if cutoff is not None:
+        if since_dt is not None or until_dt is not None:
             ts = parse_iso_utc(row.get("ts"))
-            if ts is not None and ts < cutoff:
-                continue
+            if ts is not None:
+                if since_dt is not None and ts < since_dt:
+                    continue
+                if until_dt is not None and ts > until_dt:
+                    continue
         rows.append(row)
 
     if not rows:
-        print(f"No telemetry entries in the last {days} day(s) at {ledger_path}")
+        if since or until:
+            print(f"No telemetry entries in window {win_label} at {ledger_path}")
+        else:
+            print(f"No telemetry entries in the last {days} day(s) at {ledger_path}")
         return 0
 
+    cold_limit = int(cfg["cold_prefill_tokens"])
     total = len(rows)
     cold_rows = [r for r in rows if r.get("is_cold")]
-    cold_over = [r for r in rows if int(r.get("input_tokens") or 0) >= int(cfg["cold_prefill_tokens"])]
+    cold_over = [r for r in rows if int(r.get("input_tokens") or 0) >= cold_limit]
     shadow_hits = [r for r in rows if "shadow_route" in (r.get("alerts") or [])]
     off_neon_hits = [r for r in rows if "model_switched_off_neon" in (r.get("alerts") or [])]
     bloat_hits = [r for r in rows if "context_bloat" in (r.get("alerts") or [])]
     collapse_hits = [r for r in rows if "thinking_collapse" in (r.get("alerts") or [])]
     models: dict[str, int] = {}
     model_think: dict[str, list[int]] = {}
+    model_think_tok: dict[str, list[int]] = {}
+    think_toks: list[int] = []
     for r in rows:
         m = str(r.get("model") or "unknown")
         models[m] = models.get(m, 0) + 1
         vals = model_think.setdefault(m, [])
         if r.get("thinking_chars") is not None:
             vals.append(int(r["thinking_chars"]))
+        tok_vals = model_think_tok.setdefault(m, [])
+        if r.get("est_thinking_tokens") is not None:
+            et = int(r["est_thinking_tokens"])
+            tok_vals.append(et)
+            think_toks.append(et)
 
     cold_inputs = [int(r.get("input_tokens") or 0) for r in cold_rows]
     think_chars = [int(r["thinking_chars"]) for r in rows if r.get("thinking_chars") is not None]
     total_omitted = total - len(think_chars)
 
-    print(f"Keep Neon Smart Telemetry Report ({ledger_path}, window={days}d)")
+    print(f"Keep Neon Smart Telemetry Report ({ledger_path}, window={win_label})")
     print(f"  Turns logged:       {total}")
     print(f"  Models seen:        {', '.join(f'{k}={v}' for k, v in sorted(models.items()))}")
-    print(f"  Cold/high-uncached: {len(cold_rows)} ({len(cold_over)} >= {cfg['cold_prefill_tokens']:,} uncached tokens)")
+    print(f"  Cold/high-uncached: {len(cold_rows)} ({len(cold_over)} >= {cold_limit:,} uncached tokens)")
     print(f"  Cold input p50/p95: {_format_p50_p95(cold_inputs)}")
+    if think_toks:
+        mean_tok = sum(think_toks) // len(think_toks)
+        over4k_pct = 100.0 * sum(1 for v in think_toks if v >= 4000) / len(think_toks)
+        print(
+            f"  Thinking tok p50/p90: {_format_p50_p90(think_toks, ' tok')} "
+            f"(mean={mean_tok:,}, >=4k={over4k_pct:.1f}%, n={len(think_toks):,})"
+        )
     print(
         f"  Thinking p50/p95:   {_format_p50_p95(think_chars, ' chars')} "
         f"(visible={len(think_chars)}, omitted={total_omitted}, all steps)"
@@ -887,14 +983,25 @@ def _anon_session_id(path: Path) -> str:
     return f"s-{digest}"
 
 
-def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
+def print_scan(
+    cfg: dict[str, Any],
+    days: int,
+    scan_dirs: list[Path],
+    since: str | None = None,
+    until: str | None = None,
+) -> int:
+    try:
+        since_dt, until_dt, win_label = resolve_time_window(days, since, until)
+    except ValueError as exc:
+        print(f"[keep-neon-smart] Error: {exc}", file=sys.stderr)
+        return 2
+
     transcripts = discover_transcripts(scan_dirs)
     if not transcripts:
         print("No Antigravity transcript.jsonl files found to scan.")
         return 0
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=days) if days > 0 else None
-    cutoff_ts = cutoff.timestamp() if cutoff is not None else None
+    since_ts = since_dt.timestamp() if since_dt is not None else None
 
     cold_limit = int(cfg.get("cold_prefill_tokens", 45000))
     max_ctx_limit = int(cfg.get("max_context_tokens", 250000))
@@ -905,7 +1012,11 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
     total_steps = 0
     models: dict[str, int] = {}
     model_think: dict[str, list[int]] = {}
+    model_think_tok: dict[str, list[int]] = {}
+    model_warm_tok: dict[str, list[int]] = {}
+    model_cold_tok: dict[str, list[int]] = {}
     think_chars: list[int] = []
+    think_toks: list[int] = []
     cold_inputs: list[int] = []
     shadow_count = 0
     off_neon_events: list[str] = []
@@ -915,9 +1026,9 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
     collapse_count = 0
 
     for tx_path in transcripts:
-        if cutoff_ts is not None:
+        if since_ts is not None:
             try:
-                if tx_path.stat().st_mtime < cutoff_ts:
+                if tx_path.stat().st_mtime < since_ts:
                     continue
             except OSError:
                 continue
@@ -939,10 +1050,13 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
                 continue
             if not isinstance(obj, dict) or obj.get("type") != "PLANNER_RESPONSE":
                 continue
-            if cutoff is not None:
+            if since_dt is not None or until_dt is not None:
                 created = parse_iso_utc(obj.get("created_at"))
-                if created is not None and created < cutoff:
-                    continue
+                if created is not None:
+                    if since_dt is not None and created < since_dt:
+                        continue
+                    if until_dt is not None and created > until_dt:
+                        continue
             raw_idx = obj.get("step_index")
             if isinstance(raw_idx, int) and raw_idx >= 0:
                 if raw_idx not in dedup_steps:
@@ -954,6 +1068,36 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
         session_steps = [dedup_steps[k] for k in order_keys] + unindexed_steps
         if not session_steps:
             continue
+
+        needed_indices = {
+            s["step_index"]
+            for s in session_steps
+            if isinstance(s.get("step_index"), int)
+            and ("content" in (s.get("truncated_fields") or []) or "tool_calls" in (s.get("truncated_fields") or []))
+        }
+        if needed_indices:
+            full_tx = tx_path.with_name("transcript_full.jsonl")
+            if full_tx.is_file():
+                try:
+                    full_by_idx: dict[int, dict[str, Any]] = {}
+                    for fline in full_tx.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if '"PLANNER_RESPONSE"' not in fline:
+                            continue
+                        try:
+                            fobj = json.loads(fline)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(fobj, dict) and fobj.get("type") == "PLANNER_RESPONSE":
+                            fidx = fobj.get("step_index")
+                            if isinstance(fidx, int) and fidx in needed_indices:
+                                full_by_idx[fidx] = fobj
+                    if full_by_idx:
+                        session_steps = [
+                            full_by_idx.get(s.get("step_index"), s)  # type: ignore[arg-type]
+                            for s in session_steps
+                        ]
+                except OSError:
+                    pass
 
         sessions_matched += 1
         anon_id = _anon_session_id(tx_path)
@@ -985,6 +1129,18 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
                 vals.append(t_len)
                 think_chars.append(t_len)
 
+            t_tok_vals = model_think_tok.setdefault(actual_model, [])
+            w_tok_vals = model_warm_tok.setdefault(actual_model, [])
+            c_tok_vals = model_cold_tok.setdefault(actual_model, [])
+            est_tok = estimate_step_thinking_tokens(step)
+            if est_tok is not None:
+                t_tok_vals.append(est_tok)
+                think_toks.append(est_tok)
+                if in_tok >= cold_limit:
+                    c_tok_vals.append(est_tok)
+                else:
+                    w_tok_vals.append(est_tok)
+
             if is_shadow_route(actual_model, "", cfg):
                 shadow_count += 1
 
@@ -1008,7 +1164,10 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
             bloat_sessions += 1
 
     if total_steps == 0:
-        print(f"No Antigravity transcript steps found in the last {days} day(s).")
+        if since or until:
+            print(f"No Antigravity transcript steps found in window {win_label}.")
+        else:
+            print(f"No Antigravity transcript steps found in the last {days} day(s).")
         return 0
 
     total_omitted = total_steps - len(think_chars)
@@ -1019,13 +1178,31 @@ def print_scan(cfg: dict[str, Any], days: int, scan_dirs: list[Path]) -> int:
     non_neon_breakdown = ", ".join(f"{k}={v}" for k, v in sorted(non_neon_starts.items()))
     non_neon_suffix = f" ({non_neon_breakdown})" if non_neon_breakdown else ""
 
-    print(f"Keep Neon Smart Transcript Scan (read-only, window={days}d, sessions={sessions_matched})")
+    print(f"Keep Neon Smart Transcript Scan (read-only, window={win_label}, sessions={sessions_matched})")
     print(f"  Steps scanned:          {total_steps:,}")
     print(f"  Models seen:            {', '.join(f'{k}={v}' for k, v in sorted(models.items()))}")
     print(
         f"  High-uncached Neon:     {len(cold_inputs)} step(s) >= {cold_limit:,} uncached tokens "
         f"(p50/p95: {_format_p50_p95(cold_inputs)})"
     )
+    if think_toks:
+        mean_tok = sum(think_toks) // len(think_toks)
+        over4k_pct = 100.0 * sum(1 for v in think_toks if v >= 4000) / len(think_toks)
+        print(
+            f"  Thinking tok p50/p90:   {_format_p50_p90(think_toks, ' tok')} "
+            f"(mean={mean_tok:,}, >=4k={over4k_pct:.1f}%, n={len(think_toks):,})"
+        )
+        print("  Thinking tokens by model (est. output minus visible/tool tokens, p50 / p90):")
+        for m in sorted(models):
+            all_t = model_think_tok[m]
+            warm_t = model_warm_tok[m]
+            cold_t = model_cold_tok[m]
+            m_mean = f"{sum(all_t) // len(all_t):,}" if all_t else "n/a"
+            print(
+                f"    {m}: n={len(all_t)}, all={_format_p50_p90(all_t)} (mean={m_mean}), "
+                f"warm={_format_p50_p90(warm_t)} (n={len(warm_t)}), "
+                f"cold={_format_p50_p90(cold_t)} (n={len(cold_t)})"
+            )
     print(
         f"  Thinking p50/p95:       {_format_p50_p95(think_chars, ' chars')} "
         f"(visible={len(think_chars)}, omitted={total_omitted}, all steps)"
@@ -1062,14 +1239,30 @@ def main() -> int:
         help="Directory or transcript.jsonl path to scan with --scan (repeatable).",
     )
     parser.add_argument("--days", type=int, default=7, help="Report/scan window in days (0 = all time, default: 7).")
+    parser.add_argument(
+        "--since",
+        default="",
+        help="Inclusive UTC start date (YYYY-MM-DD or ISO-8601) for --scan or --report (overrides --days).",
+    )
+    parser.add_argument(
+        "--until",
+        default="",
+        help="Inclusive UTC end date (YYYY-MM-DD or ISO-8601) for --scan or --report (overrides --days).",
+    )
     parser.add_argument("--config", default="", help="Optional path to thresholds.json.")
     args = parser.parse_args()
 
     cfg = load_config(Path(args.config) if args.config else None)
     if args.scan:
-        return print_scan(cfg, args.days, [Path(p) for p in args.scan_dir])
+        return print_scan(
+            cfg,
+            args.days,
+            [Path(p) for p in args.scan_dir],
+            since=args.since or None,
+            until=args.until or None,
+        )
     if args.report:
-        return print_report(cfg, args.days)
+        return print_report(cfg, args.days, since=args.since or None, until=args.until or None)
 
     raw = sys.stdin.read()
     if not raw.strip():
