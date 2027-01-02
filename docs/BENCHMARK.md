@@ -1,6 +1,9 @@
-# Benchmark and Reproducibility Guide
+# Benchmark and Thinking-Token Study
 
-This benchmark measures when Antigravity failure modes produce code patches that pass visible unit tests (`pytest`) yet still contain defects that require a follow-up revision or revert. All 8 Python tasks, held-out audit assertions, and recorded January 1, 2027 outputs (`agy 1.6.4`) live under `benchmarks/` with zero private session data.
+This document covers two reproducible evaluations:
+
+1. **Paired 8-task Python patch benchmark (`benchmarks/`):** Measures when silent off-Neon model switches and oversized pastes produce patches that pass visible `pytest` checks yet still contain hidden defects.
+2. **Historical thinking-token audit (`30,189` natural steps, November 26, 2026 to January 2, 2027):** Compares estimated internal thinking tokens across date windows and warm versus cold prompt caches using `keep_neon_smart.py --scan --since ... --until ...` (zero private session text distributed).
 
 ## Quick reproduction
 
@@ -17,10 +20,13 @@ python3 benchmarks/run_benchmark.py --live
 python3 benchmarks/run_benchmark.py --live --tasks t01_atomic_json --include-paste-cliff
 ```
 
-Audit your own local Antigravity transcripts for real-world downgrade frequency and uncached token volume (read-only, zero file writes):
+Audit your own local Antigravity transcripts across date windows for downgrade frequency, uncached token volume, and warm versus cold thinking tokens (read-only, zero file writes):
 
 ```bash
 python3 keep_neon_smart.py --scan --days 30
+python3 keep_neon_smart.py --scan --since 2026-12-23 --until 2026-12-27
+python3 keep_neon_smart.py --scan --since 2026-12-28 --until 2026-12-30
+python3 keep_neon_smart.py --scan --since 2026-12-31 --until 2027-01-02
 ```
 
 ## Summary across tested conditions (`agy 1.6.4`, January 1, 2027)
@@ -58,3 +64,33 @@ Two practical patterns stand out:
 - **Anonymized review converted to deterministic `pytest`:** Candidate patches from conditions A, B, and C were reviewed with model labels masked (`Candidate_1` through `Candidate_3`). Every defect identified in that review was verified in Python and encoded into `audit_suite.py` so offline reproduction requires only Python and `pytest`.
 - **Separation from personal session logs:** The `12,183`-step downgrade statistics (`26.4%` to `0.3%`) and `31.9%` warm `/compact` savings in [README.md](../README.md) come from local project transcripts that are not distributed. Run `python3 keep_neon_smart.py --scan --days 30` and `--report` to measure those operational rates on your own machine.
 - **Sample size:** Eight paired tasks (`32` total runs across four conditions) provide concrete examples of silent downgrade and paste-truncation failures rather than a large-scale leaderboard.
+
+## Historical thinking-token audit (November 26, 2026 to January 2, 2027)
+
+Auditing `30,189` natural steps across `244` local Antigravity transcripts (excluding `51` synthetic CLI benchmark sessions) separates model-specific thinking shifts from prompt-cache misses. Even when Antigravity omits visible `thinking` summary text, `output_tokens` in `transcript_full.jsonl` includes internal reasoning tokens. Subtracting visible reply and tool-call tokens (characters divided by four) matched exact CLI `thinking_tokens` counts within `0.24%` to `1.60%` across eight calibration runs.
+
+Gemini Neon (High) kept steady reasoning depth through December 27 (`360` median and `2,554` p90 thinking tokens across `2,473` steps), and cold turns (`>= 45,000` uncached tokens) matched warm turns (`693 / 2,457` vs `339 / 2,563`). Starting December 28, Gemini Neon (High) p90 thinking fell `26%` (to `1,888` across `4,313` steps) and reached `1,610` (`-37%`) from December 31 to January 2. Cold turns absorbed the steepest drop, falling `68%` at the median on December 28 to 30 (`693` to `225` tokens) and `86%` on December 31 to January 2 (to `99` tokens).
+
+Gemini Neon (XHigh) followed a separate curve, dipping `41%` in mean thinking after the December 23 client update (`1,312` to `771` tokens). From December 31 to January 2, warm Neon (XHigh) turns recovered to `485` median and `2,866` p90 thinking tokens (`471 / 2,841` overall), whereas cold turns stayed `46%` shallower at p90 (`1,559` tokens). Over the same dates, Gemini Carbon (High) showed zero degradation, rising `19%` in mean thinking tokens (`964` to `1,151`) and `9%` at p90 (`2,805` to `3,071`).
+
+| Model | UTC window | Steps | All steps `p50 / p90` (`mean`) | Warm `< 45k` `p50 / p90` (`n`) | Cold `>= 45k` `p50 / p90` (`n`) |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| `gemini-4-neon-high` | `2026-11-26..2026-12-22` *(early baseline)* | `10,309` | `306 / 2,211` (`813`) | `292 / 2,207` (`9,741`) | `589 / 2,364` (`568`) |
+| `gemini-4-neon-high` | `2026-12-23..2026-12-27` *(pre-Dec 28)* | `2,473` | `360 / 2,554` (`949`) | `339 / 2,563` (`2,318`) | `693 / 2,457` (`155`) |
+| `gemini-4-neon-high` | `2026-12-28..2026-12-30` *(dip window)* | `4,313` | `269 / 1,888` (`726`, `-26%` p90) | `271 / 1,888` (`4,143`) | `225 / 1,425` (`170`, `-68%` p50) |
+| `gemini-4-neon-high` | `2026-12-31..2027-01-02` *(hook era)* | `3,117` | `248 / 1,610` (`680`, `-37%` p90) | `257 / 1,666` (`2,982`) | `99 / 987` (`135`, `-86%` p50) |
+| `gemini-4-neon-xhigh` | `2026-11-26..2026-12-22` *(early baseline)* | `3,055` | `461 / 3,682` (`1,312`) | `443 / 3,741` (`2,831`) | `792 / 2,748` (`224`) |
+| `gemini-4-neon-xhigh` | `2026-12-23..2026-12-27` *(post-v2.43)* | `700` | `372 / 2,025` (`771`, `-41%` mean) | `372 / 2,025` (`680`) | `373 / 1,482` (`20`) |
+| `gemini-4-neon-xhigh` | `2026-12-28..2026-12-30` *(dip window)* | `470` | `337 / 2,615` (`995`) | `309 / 2,627` (`436`) | `654 / 2,615` (`34`) |
+| `gemini-4-neon-xhigh` | `2026-12-31..2027-01-02` *(hook era)* | `1,305` | `471 / 2,841` (`1,090`) | `485 / 2,866` (`1,239`) | `388 / 1,559` (`66`, `-46%` vs warm p90) |
+| `gemini-4-carbon-high` | `2026-11-26..2026-12-22` *(control)* | `2,730` | `293 / 2,805` (`964`) | `287 / 2,742` (`2,574`) | `481 / 3,821` (`156`) |
+| `gemini-4-carbon-high` | `2026-12-31..2027-01-02` *(control)* | `1,717` | `387 / 3,071` (`1,151`, `+19%` mean) | `380 / 3,083` (`1,670`) | `523 / 1,845` (`47`) |
+
+Run the same date-window comparison on your own local Antigravity transcripts (pass `--scan-dir` on your interactive session folder if you also ran synthetic `--live` benchmark trials in `~/.gemini/antigravity-cli`):
+
+```bash
+python3 keep_neon_smart.py --scan --since 2026-11-26 --until 2026-12-22
+python3 keep_neon_smart.py --scan --since 2026-12-23 --until 2026-12-27
+python3 keep_neon_smart.py --scan --since 2026-12-28 --until 2026-12-30
+python3 keep_neon_smart.py --scan --since 2026-12-31 --until 2027-01-02
+```
